@@ -57,13 +57,8 @@ struct Pair: Equatable, Identifiable {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             errors.append("Name is empty")
         }
-        if case .failure(let error) = checkPairPaths(source: source, destination: destination) {
-            switch error {
-            case .notSet, .unsafe:
-                errors.append(error.description)
-            case .sourceMissing, .destinationMissing:
-                break
-            }
+        if let error = checkPairPathSyntax(source: source, destination: destination) {
+            errors.append(error.description)
         }
         if let error = validateSchedule(backupSchedule) {
             errors.append("Backup schedule: \(error)")

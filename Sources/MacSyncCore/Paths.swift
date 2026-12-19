@@ -54,16 +54,21 @@ enum PathError: Error, Equatable, CustomStringConvertible {
     }
 }
 
+/// Syntax and containment checks that do not touch the disk.
+func checkPairPathSyntax(source: String, destination: String) -> PathError? {
+    if source.isEmpty { return .notSet("Source") }
+    if destination.isEmpty { return .notSet("Destination") }
+    if !source.hasPrefix("/") || !destination.hasPrefix("/") {
+        return .unsafe("Source and destination must be absolute paths")
+    }
+    return lexicalSafety(source: source, destination: destination)
+}
+
 /// Resolves both folders and refuses combinations where `--delete` or snapshot
 /// pruning could touch the source. The destination must already exist so an
 /// unmounted volume never turns into a new folder under `/Volumes`.
 func checkPairPaths(source: String, destination: String) -> Result<(String, String), PathError> {
-    if source.isEmpty { return .failure(.notSet("Source")) }
-    if destination.isEmpty { return .failure(.notSet("Destination")) }
-    if !source.hasPrefix("/") || !destination.hasPrefix("/") {
-        return .failure(.unsafe("Source and destination must be absolute paths"))
-    }
-    if let error = lexicalSafety(source: source, destination: destination) {
+    if let error = checkPairPathSyntax(source: source, destination: destination) {
         return .failure(error)
     }
     var isDir: ObjCBool = false

@@ -114,7 +114,7 @@ struct DetailView: View {
         } else {
             let rsyncOK = model.rsync.info != nil
             let record = model.state.pairs[draft.id]
-            let hasSnapshot = record?.lastSuccess != nil || latestSnapshotName(dest: URL(fileURLWithPath: draft.destination)) != nil
+            let hasSnapshot = record?.lastSuccess != nil || record?.lastBackup?.snapshot != nil
             HStack(spacing: 8) {
                 let backupQueued = model.queue.contains { $0.pairID == draft.id && $0.kind == .backup }
                 Button { model.enqueue(draft.id, .backup) } label: {
@@ -133,7 +133,7 @@ struct DetailView: View {
                     Label("Show snapshots", systemImage: "folder")
                 }
                 .buttonStyle(.bordered)
-                    .disabled(!directoryExists(draft.destination))
+                    .disabled(draft.destination.isEmpty)
                 if dirty {
                     Text("Save changes to run").font(.caption).foregroundStyle(.secondary)
                 }
@@ -178,24 +178,22 @@ struct DetailView: View {
     }
 
     @ViewBuilder private var folderWarnings: some View {
-        if !draft.destination.isEmpty {
-            switch checkPairPaths(source: draft.source, destination: draft.destination) {
-            case .failure(.destinationMissing) where directoryExists(URL(fileURLWithPath: draft.destination).deletingLastPathComponent().path):
+        if !draft.source.isEmpty || !draft.destination.isEmpty,
+           let inspection = model.folderInspection,
+           inspection.source == draft.source,
+           inspection.destination == draft.destination
+        {
+            if inspection.destinationMissing, inspection.destinationParentExists {
                 Text("This folder will be created when you save.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            case .failure(let error):
-                switch error {
-                case .sourceMissing, .destinationMissing:
-                    Text(error.description).foregroundStyle(.orange)
-                default:
-                    EmptyView()
-                }
-            default:
-                EmptyView()
+            } else if inspection.sourceMissing {
+                Text(PathError.sourceMissing(draft.source).description).foregroundStyle(.orange)
+            } else if inspection.destinationMissing {
+                Text(PathError.destinationMissing(draft.destination).description).foregroundStyle(.orange)
             }
-            if let info = filesystemInfo(path: draft.destination), !filesystemSupportsHardLinks(info.fsType) {
-                Text("This drive is formatted as \(info.fsType), which has no hard links. Use APFS or Mac OS Extended.")
+            if let fsType = inspection.filesystem, !filesystemSupportsHardLinks(fsType) {
+                Text("This drive is formatted as \(fsType), which has no hard links. Use APFS or Mac OS Extended.")
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -207,6 +205,7 @@ struct DetailView: View {
             let stats = model.state.pairs[draft.id]?.stats ?? .empty
             let measuring = model.statsBusy.contains(draft.id)
             let snapshotDetail: String = {
+                if stats.measured == nil { return "Press Measure disk usage" }
                 if let oldest = stats.oldest, let newest = stats.newest {
                     return "\(friendlyStamp(oldest)) – \(friendlyStamp(newest))"
                 }
@@ -215,7 +214,11 @@ struct DetailView: View {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 MetricTile(title: "Source", value: bytes(stats.sourceBytes), detail: "Live folder")
                 MetricTile(title: "Snapshots", value: bytes(stats.destinationBytes), detail: "Unchanged files stored once")
-                MetricTile(title: "Count", value: "\(stats.snapshotCount)", detail: snapshotDetail)
+                MetricTile(
+                    title: "Count",
+                    value: stats.measured == nil ? "—" : "\(stats.snapshotCount)",
+                    detail: snapshotDetail
+                )
                 MetricTile(
                     title: "Free space",
                     value: stats.freeBytes.map(formatBytes) ?? "—",
@@ -286,7 +289,7 @@ struct DetailView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            RetentionPreview(destination: draft.destination, policy: draft.retention, token: model.snapshotRefreshToken)
+            RetentionPreview(destination: draft.destination, policy: draft.retention)
         }
     }
 
@@ -696,14 +699,24 @@ struct ExcludesEditor: View {
 struct RetentionPreview: View {
     var destination: String
     var policy: Retention
-    var token: Int
     @State private var snapshots: [(String, SnapshotStamp)] = []
     @State private var latest: String?
+    @State private var loaded = false
+    @State private var loading = false
 
     var body: some View {
         Group {
             if destination.isEmpty {
                 EmptyView()
+            } else if loading {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Listing snapshots…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if !loaded {
+                Button("Preview retention") { reload() }
+                    .controlSize(.small)
+                    .help("Lists snapshot folders on the destination. Does not walk the files inside them.")
             } else if snapshots.isEmpty {
                 Text("No snapshots yet.").foregroundStyle(.secondary)
             } else {
@@ -729,11 +742,10 @@ struct RetentionPreview: View {
                 }
             }
         }
-        .onAppear { reload() }
-        .onChange(of: destination) { _ in reload() }
-        .onChange(of: token) { _ in reload() }
-        .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { _ in
-            reload()
+        .onChange(of: destination) { _ in
+            loaded = false
+            snapshots = []
+            latest = nil
         }
     }
 
@@ -741,11 +753,23 @@ struct RetentionPreview: View {
         guard !destination.isEmpty else {
             snapshots = []
             latest = nil
+            loaded = false
             return
         }
-        let url = URL(fileURLWithPath: destination, isDirectory: true)
-        snapshots = (try? listSnapshots(dest: url)) ?? []
-        latest = latestSnapshotName(dest: url)
+        loading = true
+        let path = destination
+        DispatchQueue.global(qos: .utility).async {
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            let listed = (try? listSnapshots(dest: url)) ?? []
+            let latestName = latestSnapshotName(dest: url)
+            DispatchQueue.main.async {
+                guard path == destination else { return }
+                snapshots = listed
+                latest = latestName
+                loaded = true
+                loading = false
+            }
+        }
     }
 }
 
@@ -773,15 +797,11 @@ struct LogView: View {
         }
         .onAppear { text = readLogTail(pairID: pairID) }
         .onChange(of: pairID) { _ in text = readLogTail(pairID: pairID) }
-        .onReceive(Timer.publish(every: running ? 2 : 5, on: .main, in: .common).autoconnect()) { _ in
-            text = readLogTail(pairID: pairID)
+        .onChange(of: running) { _ in text = readLogTail(pairID: pairID) }
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+            if running { text = readLogTail(pairID: pairID) }
         }
     }
-}
-
-private func directoryExists(_ path: String) -> Bool {
-    var isDir: ObjCBool = false
-    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
 }
 
 private func readLogTail(pairID: String) -> String {

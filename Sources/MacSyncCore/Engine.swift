@@ -233,6 +233,7 @@ final class Engine: @unchecked Sendable {
         changed()
     }
 
+    /// Walks the source and snapshot trees with `du`. Call only from the Measure button.
     func refreshStats(pairID: String) {
         let pair: Pair? = withLock {
             guard shared.running == nil, shared.queue.isEmpty else { return nil }

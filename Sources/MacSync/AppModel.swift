@@ -29,7 +29,7 @@ final class AppModel: ObservableObject {
     @Published var notifyToken = ""
     @Published var notifyStatus: String?
     @Published var loginEnabled = false
-    @Published var snapshotRefreshToken = 0
+    @Published var folderInspection: FolderInspection?
 
     var refreshStatus: ((AppModel) -> Void)?
     private var timer: Timer?
@@ -65,6 +65,7 @@ final class AppModel: ObservableObject {
         }
         engine.start()
         pull()
+        inspectFolders()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.pull()
         }
@@ -98,16 +99,44 @@ final class AppModel: ObservableObject {
         if running != snap.running { running = snap.running }
         if queue != snap.queue { queue = snap.queue }
         if rsync != snap.rsync { rsync = snap.rsync }
-        if waiting != snap.waiting { waiting = snap.waiting }
+        if waiting != snap.waiting {
+            waiting = snap.waiting
+            inspectFolders()
+        }
         if statsBusy != snap.statsBusy { statsBusy = snap.statsBusy }
         if notice != snap.notice { notice = snap.notice }
         if nextRuns != snap.nextRuns { nextRuns = snap.nextRuns }
-        now = Date()
+        let tick = Date()
+        let live = snap.running != nil || !snap.queue.isEmpty || flash != nil
+        if live || tick.timeIntervalSince(now) >= 15 {
+            now = tick
+        }
         if let id = selectedID, !draftIsNew, !config.pairs.contains(where: { $0.id == id }) {
             selectedID = nil
             draft = nil
+            folderInspection = nil
         }
         refreshStatus?(self)
+    }
+
+    /// Cheap existence and filesystem checks for the selected pair. Does not walk folder trees.
+    func inspectFolders() {
+        guard let draft else {
+            folderInspection = nil
+            return
+        }
+        let source = draft.source
+        let destination = draft.destination
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let inspection = FolderInspection.inspect(source: source, destination: destination)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.draft?.source == source, self.draft?.destination == destination else { return }
+                if self.folderInspection != inspection {
+                    self.folderInspection = inspection
+                }
+            }
+        }
     }
 
     var isDirty: Bool {
@@ -139,6 +168,7 @@ final class AppModel: ObservableObject {
         draft = id.flatMap { config.pair($0) }
         draftIsNew = false
         confirmDelete = false
+        inspectFolders()
     }
 
     func addPair() {
@@ -151,6 +181,7 @@ final class AppModel: ObservableObject {
         draft = pair
         draftIsNew = true
         confirmDelete = false
+        inspectFolders()
     }
 
     func discardNew() {
@@ -158,11 +189,13 @@ final class AppModel: ObservableObject {
         selectedID = first?.id
         draft = first
         draftIsNew = false
+        inspectFolders()
     }
 
     func revertDraft() {
         guard let id = draft?.id, let saved = config.pair(id) else { return }
         draft = saved
+        inspectFolders()
     }
 
     func saveDraft() {
@@ -193,7 +226,7 @@ final class AppModel: ObservableObject {
             try engine.replaceConfig(updated)
             draftIsNew = false
             showFlash("Saved \"\(draft.displayName)\"", error: false)
-            snapshotRefreshToken += 1
+            inspectFolders()
             pull()
         } catch {
             showFlash(error.localizedDescription, error: true)
@@ -214,6 +247,7 @@ final class AppModel: ObservableObject {
             draft = next
             draftIsNew = false
             confirmDelete = false
+            inspectFolders()
             showFlash("Folder pair removed. Its snapshots were left on disk.", error: false)
         } catch {
             showFlash(error.localizedDescription, error: true)
@@ -279,12 +313,14 @@ final class AppModel: ObservableObject {
         }
         draft.source = path
         self.draft = draft
+        inspectFolders()
     }
 
     func chooseDestination() {
         guard let path = chooseFolder(title: "Where to store snapshots"), var draft else { return }
         draft.destination = suggestedDestination(picked: path, source: draft.source)
         self.draft = draft
+        inspectFolders()
     }
 
     func enqueue(_ id: String, _ kind: JobKind) {
@@ -332,6 +368,38 @@ struct Flash: Equatable {
     var message: String
     var isError: Bool
     var at: Date
+}
+
+struct FolderInspection: Equatable {
+    var source: String
+    var destination: String
+    var sourceMissing: Bool
+    var destinationMissing: Bool
+    var destinationParentExists: Bool
+    var filesystem: String?
+
+    static func inspect(source: String, destination: String) -> FolderInspection {
+        var sourceIsDir: ObjCBool = false
+        let sourceMissing = !source.isEmpty
+            && (!FileManager.default.fileExists(atPath: source, isDirectory: &sourceIsDir) || !sourceIsDir.boolValue)
+        var destIsDir: ObjCBool = false
+        let destinationMissing = !destination.isEmpty
+            && (!FileManager.default.fileExists(atPath: destination, isDirectory: &destIsDir) || !destIsDir.boolValue)
+        let parent = destination.isEmpty ? "" : URL(fileURLWithPath: destination).deletingLastPathComponent().path
+        var parentIsDir: ObjCBool = false
+        let destinationParentExists = !parent.isEmpty
+            && FileManager.default.fileExists(atPath: parent, isDirectory: &parentIsDir)
+            && parentIsDir.boolValue
+        let filesystem = destinationMissing || destination.isEmpty ? nil : filesystemInfo(path: destination)?.fsType
+        return FolderInspection(
+            source: source,
+            destination: destination,
+            sourceMissing: sourceMissing,
+            destinationMissing: destinationMissing,
+            destinationParentExists: destinationParentExists,
+            filesystem: filesystem
+        )
+    }
 }
 
 private func directoryExists(_ path: String) -> Bool {

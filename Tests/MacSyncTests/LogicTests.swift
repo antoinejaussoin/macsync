@@ -280,6 +280,14 @@ final class MacSyncLogicTests: XCTestCase {
         }
     }
 
+    func testPathSyntaxDoesNotTouchDisk() {
+        XCTAssertNil(checkPairPathSyntax(source: "/Volumes/__macsync_missing_src__", destination: "/Volumes/__macsync_missing_dst__"))
+        var pair = Pair.makeNew()
+        pair.source = "/Volumes/__macsync_missing_src__"
+        pair.destination = "/Volumes/__macsync_missing_dst__"
+        XCTAssertTrue(pair.validate().isEmpty)
+    }
+
     func testConfigRoundTrip() throws {
         var config = Config.empty
         var pair = Pair.makeNew()
