@@ -50,20 +50,12 @@ func locateRsync(overridePath: String?) -> RsyncStatus {
         }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["--version"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = Pipe()
+        let text: String
         do {
-            try process.run()
-            process.waitUntilExit()
+            text = try captureStdout(path: path, arguments: ["--version"])
         } catch {
             return .missing("Could not run \(path): \(error)")
         }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let text = String(data: data, encoding: .utf8) ?? ""
         switch parseRsyncVersion(text) {
         case .success(let version):
             return .found(RsyncInfo(path: path, version: version))
@@ -421,6 +413,24 @@ private func readAll(fd: Int32) -> String {
         data.append(buffer, count: count)
     }
     return String(data: data, encoding: .utf8) ?? ""
+}
+
+/// Run a short command and return its stdout. Uses blocking reads and waitpid
+/// so the main run loop is not pumped (unlike Process.waitUntilExit).
+private func captureStdout(path: String, arguments: [String]) throws -> String {
+    let child = try spawnProcess(path: path, arguments: arguments)
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+        _ = readAll(fd: child.stderr)
+        Darwin.close(child.stderr)
+        group.leave()
+    }
+    let stdout = readAll(fd: child.stdout)
+    Darwin.close(child.stdout)
+    _ = waitFor(child.pid)
+    group.wait()
+    return stdout
 }
 
 private func waitFor(_ pid: pid_t) -> Int32 {

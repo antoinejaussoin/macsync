@@ -208,18 +208,23 @@ final class Engine: @unchecked Sendable {
 
     func replaceConfig(_ config: Config) throws {
         try saveConfig(config)
+        // Probe rsync outside the lock. Save runs on the main thread, and the
+        // UI timer's snapshot() needs this same lock.
+        let rsync = locateRsync(overridePath: config.rsyncPath)
         withLock {
             let ids = Set(config.pairs.map(\.id))
             shared.queue.removeAll { !ids.contains($0.pairID) }
             shared.waitingForDestination = shared.waitingForDestination.filter { ids.contains($0) }
-            shared.rsync = locateRsync(overridePath: config.rsyncPath)
+            shared.rsync = rsync
             shared.config = config
         }
         changed()
     }
 
     func refreshRsync() {
-        withLock { shared.rsync = locateRsync(overridePath: shared.config.rsyncPath) }
+        let path = withLock { shared.config.rsyncPath }
+        let rsync = locateRsync(overridePath: path)
+        withLock { shared.rsync = rsync }
         changed()
     }
 
