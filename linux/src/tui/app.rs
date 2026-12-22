@@ -100,6 +100,8 @@ pub struct App {
     pub snap_table: TableState,
     /// Terminal row of the first visible snapshot entry, for mouse clicks.
     pub snap_click_row: u16,
+    /// Terminal row of the first visible home-table entry, for mouse clicks.
+    pub home_click_row: u16,
     pub browse: Option<BrowseState>,
     pub log_tail: String,
     pub job_log: String,
@@ -109,6 +111,8 @@ pub struct App {
     pub job_running: bool,
     pub job_kind: String,
     pub job_pair: String,
+    /// Full-screen job overlay. When false, the project screen shows the job in the bottom panel.
+    pub job_modal_maximized: bool,
     pub backup_progress: Option<TransferProgress>,
     pub measure_progress: Option<MeasureProgress>,
     pub queue_running: Option<QueueItem>,
@@ -142,6 +146,7 @@ impl App {
             snaps: Vec::new(),
             snap_table: TableState::default(),
             snap_click_row: 0,
+            home_click_row: 3,
             browse: None,
             log_tail: String::new(),
             job_log: String::new(),
@@ -151,6 +156,7 @@ impl App {
             job_running: false,
             job_kind: String::new(),
             job_pair: String::new(),
+            job_modal_maximized: true,
             backup_progress: None,
             measure_progress: None,
             queue_running: None,
@@ -327,6 +333,7 @@ impl App {
                 self.job_running = true;
                 self.job_pair = pair_id;
                 self.job_kind = kind;
+                self.job_modal_maximized = true;
                 self.backup_progress = None;
                 self.measure_progress = None;
                 self.refresh_job_log();
@@ -357,6 +364,7 @@ impl App {
                 self.job_running = false;
                 self.job_kind.clear();
                 self.job_pair.clear();
+                self.job_modal_maximized = true;
                 self.backup_progress = None;
                 self.measure_progress = None;
                 self.queue_running = None;
@@ -368,6 +376,50 @@ impl App {
 
     pub fn measuring_pair(&self, pair_id: &str) -> bool {
         self.job_running && self.job_kind == "measure" && self.job_pair == pair_id
+    }
+
+    /// TUI job that uses the job overlay (backup, integrity, delete). Measure stays inline.
+    pub fn tui_job_view(&self) -> bool {
+        self.queue_running.is_some() || (self.job_running && self.job_kind != "measure")
+    }
+
+    pub fn job_modal_open(&self) -> bool {
+        self.tui_job_view() && self.job_modal_maximized
+    }
+
+    /// Manual TUI job or a daemon/remote job currently holding the lock.
+    pub fn any_job_running(&self) -> bool {
+        self.job_running || self.daemon_job.is_some()
+    }
+
+    pub fn toggle_job_modal(&mut self) {
+        if self.tui_job_view() {
+            self.job_modal_maximized = !self.job_modal_maximized;
+        }
+    }
+
+    pub fn minimize_job_modal(&mut self) {
+        if self.tui_job_view() {
+            self.job_modal_maximized = false;
+        }
+    }
+
+    pub fn job_pair_name(&self) -> String {
+        if self.job_pair.is_empty() {
+            return String::new();
+        }
+        self.cfg
+            .pair
+            .iter()
+            .find(|p| p.id == self.job_pair)
+            .map(|p| p.name.clone())
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|r| r.id == self.job_pair)
+                    .map(|r| r.name.clone())
+            })
+            .unwrap_or_else(|| self.job_pair.clone())
     }
 
     pub fn restore_command(&self) -> Option<String> {

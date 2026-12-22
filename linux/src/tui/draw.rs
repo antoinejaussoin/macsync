@@ -32,33 +32,43 @@ const TEAL: Color = Color::Rgb(45, 212, 191);
 const ORANGE: Color = Color::Rgb(251, 146, 60);
 const DIM: Color = Color::Rgb(100, 116, 139);
 const KEY_BG: Color = Color::Rgb(30, 41, 59);
+const RUN_BG: Color = Color::Rgb(153, 27, 27);
+const RUN_FG: Color = Color::Rgb(254, 242, 242);
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(BG).fg(TEXT)), area);
 
+    let run_bar = app.any_job_running();
+    let mut constraints = vec![Constraint::Length(1)];
+    if run_bar {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(5));
+    constraints.push(Constraint::Length(2));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(5),
-            Constraint::Length(2),
-        ])
+        .constraints(constraints)
         .split(area);
 
     draw_header(frame, chunks[0], app);
-    match app.screen {
-        Screen::Home => draw_home(frame, chunks[1], app),
-        Screen::Project => draw_project(frame, chunks[1], app),
-        Screen::Config => draw_config(frame, chunks[1], app, false),
-        Screen::Global => draw_config(frame, chunks[1], app, true),
-        Screen::Daemon => draw_daemon(frame, chunks[1], app),
-        Screen::Help => draw_help(frame, chunks[1]),
-        Screen::Browse => draw_browse(frame, chunks[1], app),
+    let mut body = 1;
+    if run_bar {
+        draw_run_bar(frame, chunks[1], app);
+        body = 2;
     }
-    draw_footer(frame, chunks[2], app);
+    match app.screen {
+        Screen::Home => draw_home(frame, chunks[body], app),
+        Screen::Project => draw_project(frame, chunks[body], app),
+        Screen::Config => draw_config(frame, chunks[body], app, false),
+        Screen::Global => draw_config(frame, chunks[body], app, true),
+        Screen::Daemon => draw_daemon(frame, chunks[body], app),
+        Screen::Help => draw_help(frame, chunks[body]),
+        Screen::Browse => draw_browse(frame, chunks[body], app),
+    }
+    draw_footer(frame, chunks[body + 1], app);
 
-    if app.queue_running.is_some() || (app.job_running && app.job_kind != "measure") {
+    if app.job_modal_open() {
         draw_progress(frame, area, app);
     }
     if app.help && app.screen != Screen::Help {
@@ -106,16 +116,19 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     };
     let job = if app.job_running {
         Span::styled(
-            format!(" {} {} ", app.job_kind, app.job_pair),
+            format!(" {} {} ", app.job_kind, app.job_pair_name()),
             Style::default()
-                .fg(Color::Black)
-                .bg(WARN)
+                .fg(RUN_FG)
+                .bg(RUN_BG)
                 .add_modifier(Modifier::BOLD),
         )
     } else if let Some(job) = &app.daemon_job {
         Span::styled(
-            format!(" remote {} {} ", job.kind, job.pair_name),
-            Style::default().fg(Color::Black).bg(ORANGE),
+            format!(" daemon {} {} ", job.kind, job.pair_name),
+            Style::default()
+                .fg(RUN_FG)
+                .bg(RUN_BG)
+                .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(" idle ", Style::default().fg(TEAL).bg(HEADER_BG))
@@ -151,32 +164,128 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+fn draw_run_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let mut spans = vec![Span::styled(
+        " JOB RUNNING ",
+        Style::default()
+            .fg(RUN_FG)
+            .bg(RUN_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.job_running {
+        let kind = if app.job_kind.is_empty() {
+            "job"
+        } else {
+            app.job_kind.as_str()
+        };
+        spans.push(Span::styled(
+            format!(" {kind}  {} ", app.job_pair_name()),
+            Style::default().fg(RUN_FG).bg(RUN_BG),
+        ));
+        if let Some(p) = &app.backup_progress {
+            spans.push(Span::styled(
+                format!(" {}%  {} ", p.percent.clamp(0, 100), p.summary_line()),
+                Style::default().fg(RUN_FG).bg(RUN_BG),
+            ));
+        } else if let Some(p) = &app.measure_progress {
+            spans.push(Span::styled(
+                format!(
+                    " measuring {}  {}/{} ",
+                    p.snapshot,
+                    p.snapshots_done + 1,
+                    p.snapshots_total.max(1)
+                ),
+                Style::default().fg(RUN_FG).bg(RUN_BG),
+            ));
+        } else if !app.status_line.is_empty() {
+            spans.push(Span::styled(
+                format!(" {} ", app.status_line),
+                Style::default().fg(RUN_FG).bg(RUN_BG),
+            ));
+        }
+        if app.tui_job_view() {
+            let view = if app.job_modal_maximized {
+                "  J minimize  esc minimize"
+            } else {
+                "  J maximize"
+            };
+            spans.push(Span::styled(
+                view,
+                Style::default().fg(Color::Rgb(254, 202, 202)).bg(RUN_BG),
+            ));
+        }
+        if app.job_kind != "delete" && app.job_kind != "measure" {
+            spans.push(Span::styled(
+                "  x cancel",
+                Style::default().fg(Color::Rgb(254, 202, 202)).bg(RUN_BG),
+            ));
+        }
+    } else if let Some(job) = &app.daemon_job {
+        spans.push(Span::styled(
+            format!(" daemon {}  {} ", job.kind, job.pair_name),
+            Style::default().fg(RUN_FG).bg(RUN_BG),
+        ));
+        if !job.started.is_empty() {
+            spans.push(Span::styled(
+                format!(" started {} ", job.started),
+                Style::default().fg(Color::Rgb(254, 202, 202)).bg(RUN_BG),
+            ));
+        }
+        if !job.queue.is_empty() {
+            spans.push(Span::styled(
+                format!(" queued {} ", job.queue.len()),
+                Style::default().fg(Color::Rgb(254, 202, 202)).bg(RUN_BG),
+            ));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(RUN_BG).fg(RUN_FG)),
+        area,
+    );
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let keys: &[(&str, &str)] = match app.screen {
-        Screen::Home => &[
-            ("a", "add"),
-            ("c", "edit"),
-            ("enter", "open"),
-            ("b", "backup"),
-            ("B", "all"),
-            ("d", "daemon"),
-            ("g", "settings"),
-            ("?", "help"),
-            ("q", "quit"),
-            ("esc", "quit"),
-        ],
-        Screen::Project => &[
-            ("↑↓", "scroll"),
-            ("b", "backup"),
-            ("i", "integrity"),
-            ("m", "measure"),
-            ("c", "config"),
-            ("e", "restore"),
-            ("d", "delete"),
-            ("x", "cancel"),
-            ("esc", "back"),
-        ],
-        Screen::Config | Screen::Global => &[
+    let job_view = app.tui_job_view();
+    let job_key = if app.job_modal_open() {
+        ("J", "minimize")
+    } else {
+        ("J", "job")
+    };
+    let keys: Vec<(&str, &str)> = match app.screen {
+        Screen::Home => {
+            let mut keys = vec![
+                ("a", "add"),
+                ("c", "edit"),
+                ("enter", "open"),
+                ("b", "backup"),
+                ("B", "all"),
+                ("d", "daemon"),
+                ("g", "settings"),
+            ];
+            if job_view {
+                keys.push(job_key);
+            }
+            keys.extend([("?", "help"), ("q", "quit"), ("esc", "quit")]);
+            keys
+        }
+        Screen::Project => {
+            let mut keys = vec![
+                ("↑↓", "scroll"),
+                ("b", "backup"),
+                ("i", "integrity"),
+                ("m", "measure"),
+                ("c", "config"),
+                ("e", "restore"),
+                ("d", "delete"),
+                ("x", "cancel"),
+            ];
+            if job_view {
+                keys.push(job_key);
+            }
+            keys.push(("esc", "back"));
+            keys
+        }
+        Screen::Config | Screen::Global => vec![
             ("type", "edit"),
             ("↑↓", "next"),
             ("ctrl-s", "save"),
@@ -184,15 +293,28 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("ctrl-x", "remove"),
             ("esc", "back"),
         ],
-        Screen::Daemon => &[("R", "reload"), ("esc", "back")],
-        Screen::Help => &[("esc", "back")],
-        Screen::Browse => &[
-            ("↑↓", "select"),
-            ("enter", "open"),
-            ("bksp", "up"),
-            ("f", "all/new"),
-            ("esc", "back"),
-        ],
+        Screen::Daemon => {
+            let mut keys = vec![("R", "reload")];
+            if job_view {
+                keys.push(job_key);
+            }
+            keys.push(("esc", "back"));
+            keys
+        }
+        Screen::Help => vec![("esc", "back")],
+        Screen::Browse => {
+            let mut keys = vec![
+                ("↑↓", "select"),
+                ("enter", "open"),
+                ("bksp", "up"),
+                ("f", "all/new"),
+            ];
+            if job_view {
+                keys.push(job_key);
+            }
+            keys.push(("esc", "back"));
+            keys
+        }
     };
     let mut spans = Vec::new();
     for (i, (key, label)) in keys.iter().enumerate() {
@@ -230,7 +352,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(text).style(Style::default().bg(BG)), area);
 }
 
-fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_home(frame: &mut Frame, area: Rect, app: &mut App) {
+    app.home_click_row = area.y.saturating_add(2);
     if app.rows.is_empty() {
         let lines = vec![
             Line::from(Span::styled(
@@ -396,8 +519,14 @@ fn pair_status(r: &PairRow, app: &App) -> String {
 }
 
 fn status_color(r: &PairRow, app: &App) -> Color {
-    if app.job_running && app.job_pair == r.id {
-        return WARN;
+    if (app.job_running && app.job_pair == r.id)
+        || app
+            .daemon_job
+            .as_ref()
+            .map(|j| j.pair_id == r.id)
+            .unwrap_or(false)
+    {
+        return BAD;
     }
     if !r.enabled {
         return DIM;
@@ -592,14 +721,18 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, chunks[1], &mut app.snap_table);
     app.snap_click_row = chunks[1].y.saturating_add(2);
 
-    let log_height = chunks[2].height.saturating_sub(2) as usize;
-    let log_lines = color_log(&app.log_tail, log_height);
-    frame.render_widget(
-        Paragraph::new(log_lines)
-            .wrap(Wrap { trim: false })
-            .block(panel(" Log ", TEAL)),
-        chunks[2],
-    );
+    if app.tui_job_view() && !app.job_modal_maximized {
+        draw_job_panel(frame, chunks[2], app);
+    } else {
+        let log_height = chunks[2].height.saturating_sub(2) as usize;
+        let log_lines = color_log(&app.log_tail, log_height);
+        frame.render_widget(
+            Paragraph::new(log_lines)
+                .wrap(Wrap { trim: false })
+                .block(panel(" Log ", TEAL)),
+            chunks[2],
+        );
+    }
 }
 
 fn draw_browse(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -996,7 +1129,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup = centered(area, 72, 24);
+    let popup = centered(area, 72, 26);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(help_lines())
@@ -1021,6 +1154,8 @@ fn help_lines() -> Vec<Line<'static>> {
         help_item("b / i / m", "backup / integrity / measure sizes"),
         help_item("c / e", "config / restore command"),
         help_item("d", "delete selected snapshot"),
+        help_item("J", "maximize or minimize the job view"),
+        help_item("esc", "minimize the job view, or go back"),
         Line::from(""),
         help_head("Snapshot browser"),
         help_item("enter", "open folder"),
@@ -1061,25 +1196,84 @@ fn help_item(key: &str, desc: &str) -> Line<'static> {
     ])
 }
 
-fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
-    let popup = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y.saturating_add(1),
-        width: area.width.saturating_sub(2).max(20),
-        height: area.height.saturating_sub(2).max(8),
+fn draw_job_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let title = format!(
+        " Job  {}  {}  (J maximize) ",
+        if app.job_kind.is_empty() {
+            "job"
+        } else {
+            app.job_kind.as_str()
+        },
+        app.job_pair_name()
+    );
+    let block = panel(title, BAD);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let show_gauge = inner.height >= 3;
+    let chunks = if show_gauge {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .split(inner)
     };
-    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(Line::from(job_header_spans(app)))
+            .style(Style::default().bg(PANEL).fg(TEXT)),
+        chunks[0],
+    );
+    let log_area = if show_gauge {
+        let pct = app
+            .backup_progress
+            .as_ref()
+            .map(|p| p.percent.clamp(0, 100) as u16)
+            .unwrap_or(0);
+        frame.render_widget(
+            Gauge::default()
+                .percent(pct)
+                .label(Span::styled(
+                    format!("{pct}%"),
+                    Style::default().fg(Color::Black).add_modifier(Modifier::BOLD),
+                ))
+                .gauge_style(Style::default().fg(ACCENT).bg(KEY_BG)),
+            chunks[1],
+        );
+        chunks[2]
+    } else if chunks.len() > 1 {
+        chunks[1]
+    } else {
+        return;
+    };
+    let log_height = log_area.height as usize;
+    let log_lines = color_log(&app.job_log, log_height);
+    frame.render_widget(
+        Paragraph::new(log_lines).style(Style::default().bg(PANEL).fg(TEXT)),
+        log_area,
+    );
+}
 
+fn job_header_spans(app: &App) -> Vec<Span<'static>> {
     let mut header = vec![
         Span::styled(
             format!(" {} ", app.job_kind),
             Style::default()
-                .fg(Color::Black)
-                .bg(WARN)
+                .fg(RUN_FG)
+                .bg(RUN_BG)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(app.job_pair.clone(), Style::default().fg(ACCENT)),
+        Span::styled(app.job_pair_name(), Style::default().fg(ACCENT)),
     ];
     if let Some(p) = &app.backup_progress {
         header.push(Span::raw("  "));
@@ -1113,8 +1307,25 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
     if app.job_kind != "delete" {
         header.push(Span::styled("   x cancel", Style::default().fg(LABEL)));
     }
+    header
+}
 
-    let block = panel(" Job ", WARN);
+fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
+    // Leave the header, red run bar, and footer visible around the overlay.
+    let top = 1 + u16::from(app.any_job_running());
+    let bottom = 2;
+    let popup = Rect {
+        x: area.x,
+        y: area.y.saturating_add(top),
+        width: area.width.max(20),
+        height: area.height.saturating_sub(top + bottom).max(8),
+    };
+    frame.render_widget(Clear, popup);
+
+    let mut header = job_header_spans(app);
+    header.push(Span::styled("   J minimize", Style::default().fg(LABEL)));
+
+    let block = panel(" Job ", BAD);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let chunks = Layout::default()

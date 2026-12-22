@@ -110,8 +110,12 @@ Useful keys:
 | `d` | Delete the selected snapshot (asks for confirmation) |
 | `d` | Daemon view |
 | `x` | Cancel the current job and clear the TUI queue |
+| `J` | Maximize or minimize the job view |
+| `esc` | Minimize the job view, or go back |
 | `?` | Help |
 | `q` | Quit from Home |
+
+While a job is running, a red status bar appears under the header for both TUI jobs and daemon jobs. The job view starts maximized; minimize it to keep working on the project screen, with progress and the job log in the bottom panel.
 
 Mouse click selects a row; click again opens it. Keyboard covers every action.
 

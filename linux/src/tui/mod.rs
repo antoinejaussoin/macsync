@@ -203,6 +203,10 @@ fn handle_key(
         return handle_edit_key(app, code);
     }
 
+    if handle_job_view_key(app, code) {
+        return Ok(false);
+    }
+
     match code {
         KeyCode::Char('q') | KeyCode::Esc if app.screen == Screen::Home => return Ok(true),
         KeyCode::Char('?') => app.help = true,
@@ -226,6 +230,24 @@ fn handle_key(
         },
     }
     Ok(false)
+}
+
+fn handle_job_view_key(app: &mut App, code: KeyCode) -> bool {
+    if !app.tui_job_view() {
+        return false;
+    }
+    match code {
+        // `j` is vim-down on Home, Project, and Browse, so the job view uses `J`.
+        KeyCode::Char('J') => {
+            app.toggle_job_modal();
+            true
+        }
+        KeyCode::Esc if app.job_modal_open() => {
+            app.minimize_job_modal();
+            true
+        }
+        _ => false,
+    }
 }
 
 fn handle_home(app: &mut App, code: KeyCode, req_tx: &mpsc::Sender<WorkRequest>) {
@@ -289,6 +311,7 @@ fn handle_project(
             }
             if let Some(pair_id) = app.selected_pair().map(|p| p.id.clone()) {
                 app.job_running = true;
+                app.job_modal_maximized = true;
                 let _ = req_tx.send(WorkRequest::Integrity { pair_id });
             }
         }
@@ -305,6 +328,7 @@ fn handle_project(
                 app.job_running = true;
                 app.job_kind = "measure".into();
                 app.job_pair = row.id.clone();
+                app.job_modal_maximized = true;
                 app.measure_progress = None;
                 let _ = req_tx.send(WorkRequest::Measure {
                     pair_id: row.id.clone(),
@@ -353,6 +377,7 @@ fn handle_confirm_delete(
             app.job_running = true;
             app.job_kind = "delete".into();
             app.job_pair = pair_id.clone();
+            app.job_modal_maximized = true;
             let _ = req_tx.send(WorkRequest::DeleteSnapshot { pair_id, snapshot });
         }
         _ => {}
@@ -560,8 +585,8 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
         MouseEventKind::Down(MouseButton::Left) => {
             // Header is row 0, table header row 2 inside the bordered body.
             let row = mouse.row;
-            if app.screen == Screen::Home && row >= 3 {
-                let idx = (row - 3) as usize;
+            if app.screen == Screen::Home && row >= app.home_click_row {
+                let idx = (row - app.home_click_row) as usize;
                 if idx < app.rows.len() {
                     if app.selected == idx {
                         app.screen = Screen::Project;
@@ -881,6 +906,7 @@ fn start_backup(app: &mut App, req_tx: &mpsc::Sender<WorkRequest>, all: bool) {
         return;
     }
     app.job_running = true;
+    app.job_modal_maximized = true;
     app.queue_finished.clear();
     let _ = req_tx.send(WorkRequest::Backup { pair_ids: ids });
 }
