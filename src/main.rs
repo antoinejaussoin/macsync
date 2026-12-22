@@ -21,10 +21,15 @@ use std::io::IsTerminal;
 use config::EXAMPLE_CONFIG;
 use paths::{config_path, data_dir, state_path};
 
+/// User-facing version from the repo-root `VERSION` file (edit that file and rebuild).
+pub fn version() -> &'static str {
+    include_str!("../VERSION").trim()
+}
+
 fn usage() -> String {
     format!(
         "\
-macsync — dated, hard-linked rsync snapshots
+macsync {version} — dated, hard-linked rsync snapshots
 
 Usage:
   macsync                     Open the TUI
@@ -32,6 +37,7 @@ Usage:
   macsync --daemon            Run the scheduler in the foreground
   macsync --install-daemon    Install and start the user service
   macsync --uninstall-daemon  Stop and remove the user service
+  macsync --version           Print the version and exit
   macsync --help              Print this help and a config example
   macsync --test-notify       Send a test ntfy.sh notification and exit
 
@@ -46,6 +52,7 @@ Example config.toml:
 
 {example}
 ",
+        version = version(),
         config = config_path().display(),
         state = state_path().display(),
         data = data_dir().display(),
@@ -88,6 +95,10 @@ fn main() {
             print!("{}", usage());
             std::process::exit(0);
         }
+        Some("--version") | Some("-V") => {
+            println!("macsync {}", version());
+            std::process::exit(0);
+        }
         Some("--install-daemon") => {
             if args.next().is_some() {
                 eprint!("{}", usage());
@@ -128,5 +139,16 @@ fn main() {
             eprint!("{}", usage());
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_file_is_a_single_nonempty_line() {
+        let v = super::version();
+        assert!(!v.is_empty());
+        assert!(!v.contains('\n'));
+        assert_eq!(v, include_str!("../VERSION").trim());
     }
 }

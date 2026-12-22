@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use crate::backup::run_backup;
 use crate::config::Config;
-use crate::integrity::run_integrity;
+use crate::integrity::{run_integrity, IntegrityOutcome};
 use crate::lock::{acquire_wait, job_started_now, write_job, JobInfo};
 use crate::logutil::PairLogger;
+use crate::notify::{backup_failed, destination_ok, destination_unavailable, integrity_failed};
 use crate::paths::{config_path, log_file, state_path};
 use crate::progress::{ChannelSink, ProgressSink};
 use crate::retention::{delete_snapshot, list_snapshots};
@@ -151,6 +152,8 @@ fn run_backup_queue(
         let log = match PairLogger::open(&log_file(&pair.id)) {
             Ok(l) => l,
             Err(e) => {
+                let message = format!("cannot open log: {e}");
+                report_notify(evt_tx, backup_failed(&cfg.notify, &pair.name, &message));
                 results.push(QueueItem {
                     pair_id: pair.id.clone(),
                     pair_name: pair.name.clone(),
@@ -192,12 +195,16 @@ fn run_backup_queue(
                     kind: "backup".into(),
                     status: format!("failed: {}", e.0),
                 });
+                let cancelled = cancel.load(Ordering::SeqCst);
+                if !cancelled {
+                    report_notify(evt_tx, backup_failed(&cfg.notify, &pair.name, &e.0));
+                }
                 let _ = evt_tx.send(WorkEvent::JobFinished {
                     pair_id: pair.id.clone(),
                     ok: false,
                     message: e.0,
                 });
-                if cancel.load(Ordering::SeqCst) {
+                if cancelled {
                     pending.clear();
                     drop(lock);
                     let _ = evt_tx.send(WorkEvent::QueueDone {
@@ -268,6 +275,12 @@ fn publish_queue(
     });
 }
 
+fn report_notify(evt_tx: &Sender<WorkEvent>, result: Result<(), String>) {
+    if let Err(e) = result {
+        let _ = evt_tx.send(WorkEvent::Status(format!("ntfy failed: {e}")));
+    }
+}
+
 fn fail_job(evt_tx: &Sender<WorkEvent>, pair_id: &str, message: String) {
     let _ = evt_tx.send(WorkEvent::JobFinished {
         pair_id: pair_id.to_string(),
@@ -312,17 +325,38 @@ fn run_one_integrity(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<Ato
     let log = match PairLogger::open(&log_file(&pair.id)) {
         Ok(l) => l,
         Err(e) => {
-            fail_job(evt_tx, &pair.id, e.to_string());
+            let message = format!("cannot open log: {e}");
+            report_notify(evt_tx, integrity_failed(&cfg.notify, &pair.name, &message));
+            fail_job(evt_tx, &pair.id, message);
             return;
         }
     };
+    if let Err(msg) = destination_ok(std::path::Path::new(&pair.destination)) {
+        log.error(&msg);
+        let mut st = AppState::load(&state_path());
+        st.mark_integrity(&pair.id, false);
+        st.record_integrity_message(&pair.id, &msg);
+        let _ = st.save(&state_path());
+        report_notify(
+            evt_tx,
+            destination_unavailable(&cfg.notify, &pair.name, &msg),
+        );
+        fail_job(evt_tx, &pair.id, msg);
+        return;
+    }
     let mut st = AppState::load(&state_path());
     match run_integrity(&cfg, &pair, &log, cancel) {
         Ok(r) => {
-            let ok = r.outcome != crate::integrity::IntegrityOutcome::Failed;
+            let ok = r.outcome != IntegrityOutcome::Failed;
             st.mark_integrity(&pair.id, ok);
             st.record_integrity_message(&pair.id, &r.message);
             let _ = st.save(&state_path());
+            if r.outcome == IntegrityOutcome::Failed {
+                report_notify(
+                    evt_tx,
+                    integrity_failed(&cfg.notify, &pair.name, &r.message),
+                );
+            }
             let _ = evt_tx.send(WorkEvent::JobFinished {
                 pair_id: pair.id.clone(),
                 ok,
@@ -334,6 +368,9 @@ fn run_one_integrity(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<Ato
             st.mark_integrity(&pair.id, false);
             st.record_integrity_message(&pair.id, &e.0);
             let _ = st.save(&state_path());
+            if !cancel.load(Ordering::SeqCst) {
+                report_notify(evt_tx, integrity_failed(&cfg.notify, &pair.name, &e.0));
+            }
             let _ = evt_tx.send(WorkEvent::JobFinished {
                 pair_id: pair.id.clone(),
                 ok: false,

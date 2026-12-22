@@ -478,6 +478,9 @@ fn handle_config_key(app: &mut App, key: KeyEvent) -> Result<bool, String> {
         }
         KeyCode::Char('s') | KeyCode::Char('S') if ctrl => save_from_form(app),
         KeyCode::F(2) => save_from_form(app),
+        KeyCode::Char('t') | KeyCode::Char('T') if ctrl && app.screen == Screen::Global => {
+            test_notify_from_form(app);
+        }
         KeyCode::Char('x') if ctrl && app.screen == Screen::Config => {
             let _ = commit_edit(app);
             remove_selected_pair(app);
@@ -946,6 +949,24 @@ fn start_backup(app: &mut App, req_tx: &mpsc::Sender<WorkRequest>, all: bool) {
     app.job_modal_maximized = true;
     app.queue_finished.clear();
     let _ = req_tx.send(WorkRequest::Backup { pair_ids: ids });
+}
+
+fn test_notify_from_form(app: &mut App) {
+    if let Err(e) = commit_edit(app) {
+        app.flash(e);
+        return;
+    }
+    if !app.cfg.notify.enabled() {
+        app.flash("Set notify.topic first");
+        begin_edit(app);
+        return;
+    }
+    let (title, body) = crate::notify::test_message();
+    match crate::notify::publish(&app.cfg.notify, &title, &body, "white_check_mark") {
+        Ok(()) => app.flash("Test notification sent"),
+        Err(e) => app.flash(format!("ntfy: {e}")),
+    }
+    begin_edit(app);
 }
 
 fn save_from_form(app: &mut App) {

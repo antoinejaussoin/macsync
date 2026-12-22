@@ -5,10 +5,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-MAC_DIR="$ROOT/linux"
 HOST="${MAC_HOST:-mini}"
 REMOTE_DIR="${MAC_REMOTE_DIR:-/Users/antoine/macsync}"
-# Always build into linux/target, even if the caller has CARGO_TARGET_DIR set.
+# Always build into ./target, even if the caller has CARGO_TARGET_DIR set.
 unset CARGO_TARGET_DIR
 REMOTE_BIN="$REMOTE_DIR/macsync"
 REMOTE_NEW="$REMOTE_DIR/macsync.new"
@@ -54,19 +53,19 @@ esac
 
 LOCAL_HOST="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ "$TARGET" == "$LOCAL_HOST" ]]; then
-	BIN="$MAC_DIR/target/release/macsync"
+	BIN="$ROOT/target/release/macsync"
 	echo "==> Building release $TARGET"
 	(
-		cd "$MAC_DIR"
+		cd "$ROOT"
 		cargo build --release
 	)
 else
 	rustup target list --installed | grep -qx "$TARGET" \
 		|| die "missing Rust target $TARGET (rustup target add $TARGET)"
-	BIN="$MAC_DIR/target/$TARGET/release/macsync"
+	BIN="$ROOT/target/$TARGET/release/macsync"
 	echo "==> Building release $TARGET"
 	(
-		cd "$MAC_DIR"
+		cd "$ROOT"
 		cargo build --release --target "$TARGET"
 	)
 fi

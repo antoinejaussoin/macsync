@@ -1,134 +1,182 @@
-# macsync
+# MacSync (Rust TUI and daemon)
 
-MacSync is a menu-bar app for macOS, built with SwiftUI, that keeps dated snapshots of folders using
-[rsync](https://rsync.samba.org/) from Homebrew. Each run creates a complete,
-browsable copy of the source folder; files that did not change are hard-linked
-to the previous snapshot, so a snapshot only costs the space of what changed
-(the same idea as Time Machine).
+`macsync` keeps dated snapshots of folders with rsync and hard links (`--link-dest`). Unchanged files share disk blocks, the same idea as Time Machine.
 
-```text
-/Volumes/Backup/Documents snapshots/
-  2026-10-10T020000/      full tree, unchanged files hard-linked
-  2026-10-11T020000/
-  latest -> 2026-10-11T020000
-```
+Running `macsync` with no arguments opens the TUI. The scheduler is `macsync --daemon`. That daemon runs as **your** user: a systemd user service on Linux, or a LaunchAgent on macOS. Install or uninstall it from the TUI daemon screen.
 
-## Features
-
-- Several folder pairs (source and destination), each with its own schedule.
-- Full dated snapshots with `rsync --link-dest`; `latest` only moves after a successful run.
-- Tiered retention per pair: last N, one per day / week / month for N periods, one per year (forever or N years), with a preview of what would be removed.
-- Optional read-only snapshots (files copied without write permission, folders locked).
-- Integrity check by checksum, manually or on its own schedule.
-- Stats: source size, space used by all snapshots (hard links counted once), snapshot count and range, free space.
-- Menu-bar icon with status, per-pair "back up now", and no Dock icon. Optional launch at login.
+Sources may be a local folder or `user@host:path`. Destinations are always a local snapshot root.
 
 ## Requirements
 
-- macOS 13 or newer.
-- A destination formatted as APFS or Mac OS Extended. exFAT and FAT have no hard links and are refused.
-- Swift 5.9 or newer (Xcode 15 or newer) to build. The bundle script downloads and compiles rsync 3.5.1, linked only to macOS system libraries, and puts it in the app. Apple's `/usr/bin/rsync` (openrsync) is not used. `swift test` and `swift run` still use Homebrew rsync when you have not built the app.
+- GNU `rsync` **3.1 or newer** (not Apple openrsync)
+- `openssh-client` / OpenSSH for remote sources
+- `curl` for optional [ntfy.sh](https://ntfy.sh) notifications
 
-## Build and install
+On Ubuntu:
 
-```sh
-scripts/bundle.sh             # builds dist/MacSync.app
-scripts/bundle.sh --install   # and copies it to /Applications
-make                          # builds it and copies it to mini:/Users/antoine/macsync over SSH
-make HOST=other REMOTE_DIR=/path   # another machine or folder
+```bash
+sudo apt update
+sudo apt install -y rsync openssh-client curl
+rsync --version   # confirm 3.1+
 ```
 
-Open `/Applications/MacSync.app`. The window opens on first launch; afterwards
-use the menu-bar icon (a clock with an arrow) and "Open MacSync…".
+On macOS, install Homebrew rsync. Apple’s `/usr/bin/rsync` is openrsync and is rejected. If `rsync_path` is missing or openrsync, macsync looks for `/opt/homebrew/bin/rsync` and `/usr/local/bin/rsync`.
 
-### Full Disk Access
-
-To back up Desktop, Documents, Downloads, Photos libraries and other protected
-folders, add MacSync in System Settings > Privacy & Security > Full Disk Access
-(the welcome screen has a button for this). Without it rsync fails with exit
-code 23 ("some files could not be copied").
-
-The bundle is ad-hoc signed by default, so macOS treats each rebuild as a new
-app and the grant has to be given again. Set `SIGN_IDENTITY` to a certificate
-name from your keychain to keep it across builds:
-
-```sh
-SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" scripts/bundle.sh --install
+```bash
+brew install rsync
 ```
 
-## How it works
+On each remote host: GNU rsync 3.1+ and an SSH login that can **read** the source folders. On a Mac remote, set:
 
-### A backup run
+```toml
+remote_rsync_path = "/opt/homebrew/bin/rsync"
+```
 
-1. Checks the folders: the destination must already exist (an unplugged drive never becomes a new folder under `/Volumes`), neither folder may contain the other, and an empty source is refused.
-2. Removes any `.inprogress-*` folder left by an interrupted run.
-3. Runs, without a shell:
+## Build
 
-   ```text
-   rsync -aHAX --delete --delete-excluded --info=stats2,progress2 \
-     [--chmod=Fa-w] [--exclude=PATTERN ...] \
-     --link-dest=<previous snapshot> <source>/ <destination>/.inprogress-<stamp>/
-   ```
+Host build (macOS or Linux):
 
-   `-aHAX` keeps permissions, times, symlinks, hard links, ACLs and extended attributes.
-4. Copying starts immediately. One rsync command does the backup. On a local disk that command forks into three processes (the client, and the two sides of its internal pipe); that is rsync itself, not three backups. The on-screen time left is rsync's own estimate. Bytes copied, rate, and files transferred come from that same progress line. Source and snapshot sizes are not measured unless you press Measure disk usage.
-5. On success (exit 0, or 24 when files vanished mid-copy) renames the folder to its stamp, points `latest` at it, applies retention, then locks the new snapshot's folders if read-only is on. On failure `latest` is not touched.
+```bash
+make release
+# binary: target/release/macsync
+```
 
-Only one rsync runs at a time; other jobs wait in a queue.
+The version string lives in the repo-root `VERSION` file. Edit that file and rebuild; `macsync --version` and the TUI header show it.
 
-### Retention
+Cross-compile for Ubuntu amd64:
 
-Applied after every successful backup. Defaults:
+```bash
+rustup target add x86_64-unknown-linux-gnu
+make linux-amd64
+# binary: target/x86_64-unknown-linux-gnu/release/macsync
+```
 
-| Tier | Default |
+On Ubuntu amd64 that uses the host linker. From macOS, `make linux-amd64` uses `zig` as the cross linker (`brew install zig`).
+
+## Install the binary
+
+```bash
+mkdir -p ~/.local/bin
+install -m 755 macsync ~/.local/bin/macsync
+```
+
+## SSH (your key)
+
+For remote sources, macsync runs `ssh -o BatchMode=yes` so `~/.ssh/config` Host aliases work. It will not prompt for a new host key.
+
+```bash
+ssh -o BatchMode=yes antoine@mini 'echo ok'
+```
+
+Only set `[ssh] identity_file` / `port` when you need to override ssh_config.
+
+## Config
+
+`config.toml` lives **next to the binary** (same directory). `MACSYNC_CONFIG` overrides if set. If the file is missing, `macsync` creates an empty one. Open the TUI and press `a` to add the first project.
+
+| Path | Purpose |
+|------|---------|
+| `<dir-of-macsync>/config.toml` | Config |
+| `<dir-of-macsync>/state.toml` | Last run, scheduler anchor, cached snapshot sizes |
+| `<dir-of-macsync>/logs/<id>.log` | Per-pair logs |
+
+Each `[[pair]]` needs:
+
+- `source` = absolute local path, or `user@host:absolute/path`
+- `destination` = **absolute local** directory that holds dated snapshots. Create it first.
+
+Empty `backup_schedule` / `integrity_schedule` means that job is manual only. The TUI shows the cron formula and an English translation, for example `0 4 * * 0 (every Sunday at 4am)`.
+
+## TUI
+
+```bash
+macsync
+# same as:
+macsync --interactive
+```
+
+The TUI needs a terminal. Cheap stats (snapshot count, last run, free space, cached sizes) refresh without walking backup trees. Unique snapshot size is computed only when you press **m** on a project. Those sizes are stored in `state.toml`. Finished snapshots do not change, so cached sizes stay valid until retention deletes an older snapshot. Incomplete `.inprogress-*` folders are never measured.
+
+Useful keys:
+
+| Key | Action |
 | --- | --- |
-| Last | 30 snapshots |
-| Daily | off |
-| Weekly | off |
-| Monthly | 3 months |
-| Yearly | every year, forever |
+| `enter` | Open the selected project |
+| `b` / `B` | Back up the selected pair / all enabled pairs |
+| `m` | Measure unique snapshot sizes |
+| `i` | Integrity check |
+| `c` / `g` | Edit pair config / global settings |
+| `e` | Show and copy a restore `rsync` command |
+| `d` | Delete the selected snapshot (asks for confirmation) |
+| `d` | Daemon view |
+| `i` / `u` | On the daemon screen: install or uninstall the user service |
+| `x` | Cancel the current job and clear the TUI queue |
+| `J` | Maximize or minimize the job view |
+| `esc` | Minimize the job view, or go back |
+| `?` | Help |
+| `q` | Quit from Home |
 
-Each calendar tier keeps the newest snapshot of each of its N most recent
-periods. A period already covered by another tier counts, so it is not stored
-twice. With daily backups and the defaults you keep the last 30 days, the end
-of the month before those, and the last snapshot of every previous year. The
-snapshot `latest` points at is never removed, and only folders named like
-`2026-10-11T020000` are ever deleted.
+While a job is running, a red status bar appears under the header for both TUI jobs and daemon jobs. The job view starts maximized; minimize it to keep working on the project screen, with progress and the job log in the bottom panel.
 
-### Read-only snapshots
+Mouse click selects a row; click again opens it. Keyboard covers every action.
 
-With the option on (the default), files are copied with `--chmod=Fa-w`, so
-`--link-dest` still sees matching permissions and keeps hard-linking, and the
-snapshot's folders are made read-only after the run. Files restored from a
-snapshot come back read-only; `chmod -R u+w` fixes that. Turning the option on
-or off makes the next backup copy every file once.
+If the daemon is already running, the TUI can still start a backup. A lock file prevents two rsync jobs at once; the TUI waits and shows the wait list.
 
-### Integrity check
+## Deploy to the Linux box
 
-```text
-rsync -aHAX --dry-run --checksum --delete --out-format=%i|%n <source>/ <latest snapshot>/
+From the repo root, on a machine that can `ssh prunes`:
+
+```bash
+scripts/deploy-linux.sh
 ```
 
-Nothing is written. Every file in the source is compared with the latest
-snapshot by content, and the result is grouped into:
+That builds a Linux release binary, copies **only** the binary to `/home/antoine/macsync/macsync`, updates the user unit to `macsync --daemon` if needed, and restarts the daemon. It never modifies or deletes `config.toml`. Override with `LINUX_HOST` and `LINUX_REMOTE_DIR`.
 
-- **Same size and date, different content**: the signal for silent corruption or tampering (reported as a failure and a notification).
-- Edited, new or deleted since the snapshot: normal changes that the next backup picks up.
+## Deploy to the Mac
 
-This checks the latest snapshot against the live source. Older snapshots are
-not compared, since their files legitimately differ from today's source.
+From the repo root, on a Mac that can `ssh mini`:
 
-### Schedules
+```bash
+scripts/deploy-macos.sh
+```
 
-Schedules are standard 5-field cron expressions (`minute hour day month
-weekday`, Sunday = 0), evaluated by the app itself every 15 seconds. The UI
-offers presets (hourly, daily, weekly) and a custom field. If the Mac was asleep
-or the destination drive was unplugged at the scheduled time, the job runs once
-as soon as possible. Empty means manual only.
+That builds a macOS release binary for the remote architecture, copies **only** the binary to `/Users/antoine/macsync/macsync`, and restarts the LaunchAgent when `config.toml` already has at least one project. It never modifies or deletes `config.toml`. Override with `MAC_HOST` and `MAC_REMOTE_DIR`. If the remote config is missing or empty, the script leaves the daemon stopped so you can open the TUI, add a project, and install the LaunchAgent.
 
-### Notifications (ntfy.sh)
+## Daemon
 
-Optional push alerts via [ntfy.sh](https://ntfy.sh) (same `[notify]` block as the Linux daemon). In `~/.config/macsync/config.toml`:
+The scheduler is `macsync --daemon`. From the TUI, press `d` then `i` to install and start the user service, or `u` to uninstall it. The same actions are available as:
+
+```bash
+macsync --install-daemon
+macsync --uninstall-daemon
+```
+
+Install writes a user-level service that starts **this** binary with `--daemon`, then starts it. Add at least one project and save before installing.
+
+On Linux the service is a systemd user unit at `~/.config/systemd/user/macsync.service`. Install tries `loginctl enable-linger` so the daemon can keep running after logout.
+
+On macOS the service is a LaunchAgent at `~/Library/LaunchAgents/com.macsync.daemon.plist`. Logs go to `<data-dir>/logs/daemon.log`.
+
+`make deploy-linux` copies `macsync`, a `Makefile`, and `config.example.toml` into `/home/antoine/macsync/` (override with `LINUX_REMOTE_DIR`). On the Linux box you can still install with Make:
+
+```bash
+cd ~/macsync
+cp -n config.example.toml config.toml   # once, then edit
+make install-service                    # linger + systemd --user unit + enable --now
+```
+
+If you installed an older unit that ran bare `macsync`, reinstall the service or change `ExecStart`.
+
+```bash
+systemctl --user status macsync
+journalctl --user -u macsync -f
+systemctl --user reload macsync    # SIGHUP — reread config
+systemctl --user stop macsync
+```
+
+## Notifications (ntfy.sh)
+
+Set a topic in `config.toml`, or in the TUI with `g` (settings). Empty topic turns alerts off.
 
 ```toml
 [notify]
@@ -136,67 +184,17 @@ topic = "https://ntfy.sh/your-secret-topic"
 mount_remind_hours = 6
 ```
 
-Or set the topic under **Notifications (ntfy)** in the sidebar and press **Test notification**. Local Notification Center alerts still fire; ntfy is added when a topic is set. Alerts cover backup failures and missing destinations (unplugged drives).
+macsync posts to that topic when a backup fails, an integrity check fails, or a destination is missing or unmounted. Mount alerts repeat at most once every `mount_remind_hours` while the destination stays unavailable. Cancelled jobs do not notify.
 
-### Launch at login
-
-The "Launch at login" switch writes `~/Library/LaunchAgents/com.macsync.agent.plist`,
-which starts the app with `--background` at the next login (window hidden,
-icon in the menu bar). Turn it on from the installed `/Applications/MacSync.app`
-so the login item points at that copy.
-
-## Restoring
-
-Snapshots are plain folders. Copy files back with Finder, or with rsync:
-
-```sh
-rsync -aHAX "/Volumes/Backup/Documents snapshots/2026-10-11T020000/Report.pages" ~/Documents/
+```bash
+macsync --test-notify
 ```
 
-## What this protects against
+In the TUI settings screen, `ctrl-t` sends the same test notification.
 
-Ransomware that encrypts or deletes files in the source cannot reach older
-snapshots through the source, so you can restore from before the attack. Hard
-links mean snapshots share disk blocks: this is version history, not multiple
-independent copies, and damage to the destination drive affects them all.
-Read-only snapshots stop casual rewrites, but anything running as your user can
-undo the permissions. For real isolation, unplug the backup drive between runs
-or rotate a second, offline drive.
+## Notes
 
-## Files
-
-| What | Where |
-| --- | --- |
-| Configuration | `~/Library/Application Support/MacSync/config.toml` |
-| Run history and stats | `~/Library/Application Support/MacSync/state.toml` |
-| Logs (one per pair) | `~/Library/Logs/MacSync/<pair-id>.log` |
-| Login item | `~/Library/LaunchAgents/com.macsync.agent.plist` |
-
-Example `config.toml`:
-
-```toml
-[[pair]]
-id = "4f1c2a9b7d10"
-name = "Documents"
-source = "/Users/me/Documents"
-destination = "/Volumes/Backup/Documents snapshots"
-enabled = true
-backup_schedule = "0 * * * *"
-integrity_schedule = "0 4 * * 0"
-excludes = [".DS_Store", "node_modules/"]
-read_only = true
-
-[pair.retention]
-keep_last = 30
-keep_daily = 0
-keep_weekly = 0
-keep_monthly = 3
-keep_yearly = "forever"   # or a number of years
-```
-
-## Development
-
-```sh
-swift test                                    # unit tests, including an rsync snapshot test when Homebrew rsync is installed
-MACSYNC_HOME=/tmp/macsync-dev swift run       # separate config, state and logs
-```
+- Only one rsync runs at a time (pairs are sequential). The TUI and daemon share that lock.
+- Destination must be local; hard links and retention live on this disk.
+- Snapshot names look like `2026-10-11T081300`; `latest` is a relative symlink updated only after a successful run.
+- Unique size of the first snapshot is about its full allocated size. Later snapshots count only files whose inode first appears there, so hard-linked files are not counted again.

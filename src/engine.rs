@@ -14,7 +14,8 @@ use crate::lock::{
 };
 use crate::logutil::{ensure_data_dirs, set_echo_stdio, PairLogger};
 use crate::notify::{
-    clear_mount_alert, destination_ok, mark_mount_alert, publish, should_mount_alert,
+    backup_failed, clear_mount_alert, destination_ok, destination_unavailable, integrity_failed,
+    mark_mount_alert, publish, should_mount_alert,
 };
 use crate::paths::{config_path, log_file, state_path};
 use crate::progress::{ProgressSink, StdioSink};
@@ -119,7 +120,14 @@ fn run_job(
     let log = match PairLogger::open(&log_file(pair_id)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("macsync: cannot open log for {pair_id}: {e}");
+            let msg = format!("cannot open log for {pair_id}: {e}");
+            eprintln!("macsync: {msg}");
+            match kind {
+                JobKind::Backup => report_notify(backup_failed(&cfg.notify, &pair.name, &msg)),
+                JobKind::Integrity => {
+                    report_notify(integrity_failed(&cfg.notify, &pair.name, &msg))
+                }
+            }
             return;
         }
     };
@@ -158,28 +166,50 @@ fn run_job(
                     st.mark_backup(pair_id, false);
                     let _ = st.save(state_file);
                     drop(st);
-                    notify_backup_failed(cfg, &pair.name, &e.0);
+                    if !cancel.load(Ordering::SeqCst) {
+                        report_notify(backup_failed(&cfg.notify, &pair.name, &e.0));
+                    }
                 }
             }
         }
-        JobKind::Integrity => match run_integrity(cfg, &pair, &log, cancel) {
-            Ok(r) => {
-                let ok = r.outcome != IntegrityOutcome::Failed;
-                let mut st = state.lock().unwrap();
-                st.merge_from_disk(state_file);
-                st.mark_integrity(pair_id, ok);
-                st.record_integrity_message(pair_id, &r.message);
-                let _ = st.save(state_file);
-            }
-            Err(e) => {
-                log.error(&e.0);
+        JobKind::Integrity => {
+            if let Err(msg) = destination_ok(Path::new(&pair.destination)) {
+                log.error(&msg);
+                maybe_notify_mount(cfg, state, state_file, &pair.id, &pair.name, &msg);
                 let mut st = state.lock().unwrap();
                 st.merge_from_disk(state_file);
                 st.mark_integrity(pair_id, false);
-                st.record_integrity_message(pair_id, &e.0);
+                st.record_integrity_message(pair_id, &msg);
                 let _ = st.save(state_file);
+                return;
             }
-        },
+            match run_integrity(cfg, &pair, &log, cancel) {
+                Ok(r) => {
+                    let ok = r.outcome != IntegrityOutcome::Failed;
+                    let mut st = state.lock().unwrap();
+                    st.merge_from_disk(state_file);
+                    st.mark_integrity(pair_id, ok);
+                    st.record_integrity_message(pair_id, &r.message);
+                    let _ = st.save(state_file);
+                    drop(st);
+                    if r.outcome == IntegrityOutcome::Failed {
+                        report_notify(integrity_failed(&cfg.notify, &pair.name, &r.message));
+                    }
+                }
+                Err(e) => {
+                    log.error(&e.0);
+                    let mut st = state.lock().unwrap();
+                    st.merge_from_disk(state_file);
+                    st.mark_integrity(pair_id, false);
+                    st.record_integrity_message(pair_id, &e.0);
+                    let _ = st.save(state_file);
+                    drop(st);
+                    if !cancel.load(Ordering::SeqCst) {
+                        report_notify(integrity_failed(&cfg.notify, &pair.name, &e.0));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -194,12 +224,8 @@ fn reconcile_pair_cache(state: &mut AppState, pair_id: &str, dest: &Path) {
     }
 }
 
-fn notify_backup_failed(cfg: &Config, pair_name: &str, error: &str) {
-    if !cfg.notify.enabled() {
-        return;
-    }
-    let title = format!("Backup failed: {pair_name}");
-    if let Err(e) = publish(&cfg.notify, &title, error, "x,warning") {
+fn report_notify(result: Result<(), String>) {
+    if let Err(e) = result {
         eprintln!("macsync: notify failed: {e}");
     }
 }
@@ -220,8 +246,7 @@ fn maybe_notify_mount(
     if !should_mount_alert(&pair_state, cfg.notify.mount_remind_hours) {
         return;
     }
-    let title = format!("Destination unavailable: {pair_name}");
-    match publish(&cfg.notify, &title, message, "warning,cd") {
+    match destination_unavailable(&cfg.notify, pair_name, message) {
         Ok(()) => {
             st.merge_from_disk(state_file);
             mark_mount_alert(&mut st, pair_id);

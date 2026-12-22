@@ -5,6 +5,7 @@
 remote_rsync_path = "/opt/homebrew/bin/rsync"
 
 # Push alerts via https://ntfy.sh (phone app). Empty topic = off.
+# Posts on backup failure, integrity failure, and a missing destination.
 [notify]
 # topic = "https://ntfy.sh/your-secret-topic"
 # token = ""
