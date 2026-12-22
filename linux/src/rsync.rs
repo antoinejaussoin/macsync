@@ -166,6 +166,8 @@ pub fn backup_arguments(p: &BackupArgParams<'_>) -> Vec<String> {
         "--delete".into(),
         "--delete-excluded".into(),
         "--info=stats2,progress2".into(),
+        // stdout is a pipe, so rsync block-buffers unless line buffering is forced.
+        "--outbuf=L".into(),
     ];
     append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
     append_xattr_filters(&mut args);
@@ -317,6 +319,7 @@ pub fn parse_progress(line: &str) -> Option<TransferProgress> {
         return None;
     }
     let bytes_text = tokens[0].replace(',', "");
+    let bytes_text = bytes_text.strip_suffix('B').unwrap_or(&bytes_text);
     let bytes = bytes_text.parse().ok()?;
     let percent = tokens[1].trim_end_matches('%').parse().ok()?;
     let rate = tokens[2].to_string();
@@ -455,6 +458,7 @@ mod tests {
         assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
         assert!(args.contains(&"--filter=-x! user.*".to_string()));
         assert!(args.contains(&"--delete".to_string()));
+        assert!(args.contains(&"--outbuf=L".to_string()));
         assert!(args.contains(&"--chmod=Fa-w".to_string()));
         assert!(args.contains(&"--exclude=.DS_Store".to_string()));
         assert!(args.contains(&"--rsync-path=/opt/homebrew/bin/rsync".to_string()));
@@ -526,6 +530,14 @@ mod tests {
         assert_eq!(p.files_transferred, 12);
         assert!(!p.scanning);
         assert!(p.summary_line().contains("1.2 MB"));
+
+        let with_b = parse_progress(
+            "3,836,981,269B   2%   8.01MB/s    0:07:59 (xfr#12, ir-chk=6297/69211)",
+        )
+        .unwrap();
+        assert_eq!(with_b.bytes, 3_836_981_269);
+        assert_eq!(with_b.percent, 2);
+        assert!(with_b.scanning);
     }
 
     #[test]

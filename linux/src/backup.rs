@@ -447,11 +447,11 @@ fn handle_rsync_line(
             *g = Some(progress.clone());
         }
         sink.on_progress(&progress);
-        // Throttle log noise: at most every 3s (progress2 updates many times/sec via \r).
+        // Keep the live log moving, but not on every progress2 tick.
         let should_log = last_progress_log
             .lock()
             .map(|mut t| {
-                if t.elapsed() >= Duration::from_secs(3) {
+                if t.elapsed() >= Duration::from_secs(1) {
                     *t = Instant::now();
                     true
                 } else {
