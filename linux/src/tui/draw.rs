@@ -10,6 +10,7 @@ use super::app::{
     format_opt_bytes, global_field_value, pair_field_value, App, PairRow, Screen, SnapRow,
     GLOBAL_FIELDS, PAIR_FIELDS,
 };
+use super::browse::{self, BrowseFilter, EntryKind};
 
 // Dark slate theme with high-contrast labels and status colors.
 const BG: Color = Color::Rgb(16, 20, 28);
@@ -52,6 +53,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Global => draw_config(frame, chunks[1], app, true),
         Screen::Daemon => draw_daemon(frame, chunks[1], app),
         Screen::Help => draw_help(frame, chunks[1]),
+        Screen::Browse => draw_browse(frame, chunks[1], app),
     }
     draw_footer(frame, chunks[2], app);
 
@@ -85,6 +87,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Global => "Settings",
         Screen::Daemon => "Daemon",
         Screen::Help => "Help",
+        Screen::Browse => "Snapshot",
     };
     let daemon = if app.daemon_alive {
         Span::styled(
@@ -177,6 +180,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         ],
         Screen::Daemon => &[("R", "reload"), ("esc", "back")],
         Screen::Help => &[("esc", "back")],
+        Screen::Browse => &[
+            ("↑↓", "select"),
+            ("enter", "open"),
+            ("bksp", "up"),
+            ("f", "all/new"),
+            ("esc", "back"),
+        ],
     };
     let mut spans = Vec::new();
     for (i, (key, label)) in keys.iter().enumerate() {
@@ -580,6 +590,104 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
+fn draw_browse(frame: &mut Frame, area: Rect, app: &mut App) {
+    let Some(state) = app.browse.as_mut() else {
+        frame.render_widget(Paragraph::new("No snapshot open"), area);
+        return;
+    };
+    let filter = match state.filter {
+        BrowseFilter::All => "all files",
+        BrowseFilter::Modified => "new files only",
+    };
+    let path = if state.rel.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", state.rel.display())
+    };
+    let status = if let Some(err) = &state.error {
+        err.clone()
+    } else if state.loading {
+        "listing…".into()
+    } else if state.sizing {
+        format!("sizing folders… {} files", state.files_seen)
+    } else {
+        "ready".into()
+    };
+    let title = format!(
+        " {}  {}  {}  {} ",
+        state.snapshot, path, filter, status
+    );
+    let visible = browse::visible_entries(&state.entries, state.filter);
+    if state.selected >= visible.len() {
+        state.selected = visible.len().saturating_sub(1);
+    }
+    let rows = visible.iter().enumerate().map(|(vis_i, idx)| {
+        let entry = &state.entries[*idx];
+        let selected = vis_i == state.selected;
+        let base = if selected {
+            Style::default().fg(SEL_FG).bg(SEL_BG)
+        } else {
+            Style::default().fg(entry_color(entry)).bg(PANEL)
+        };
+        let name = if entry.is_dir {
+            format!("{}/", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let kind = match entry.kind {
+            EntryKind::Linked => "link",
+            EntryKind::New => "new",
+            EntryKind::Mixed => "changed",
+        };
+        Row::new(vec![
+            Cell::from(name).style(base.add_modifier(Modifier::BOLD)),
+            Cell::from(kind).style(base),
+            Cell::from(size_label(entry.full_bytes)).style(base),
+            Cell::from(size_label(entry.new_bytes)).style(base),
+        ])
+        .style(base)
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(55),
+            Constraint::Length(10),
+            Constraint::Length(12),
+            Constraint::Length(12),
+        ],
+    )
+    .header(
+        Row::new(vec!["Name", "Kind", "Full", "New"]).style(
+            Style::default()
+                .fg(TITLE)
+                .bg(HEADER_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(panel(title, PINK))
+    .style(Style::default().bg(PANEL).fg(TEXT));
+    if visible.is_empty() {
+        state.table.select(None);
+    } else {
+        state.table.select(Some(state.selected));
+    }
+    frame.render_stateful_widget(table, area, &mut state.table);
+    state.click_row = area.y.saturating_add(2);
+}
+
+fn entry_color(entry: &browse::BrowseEntry) -> Color {
+    match entry.kind {
+        EntryKind::New => PINK,
+        EntryKind::Mixed => WARN,
+        EntryKind::Linked => TEAL,
+    }
+}
+
+fn size_label(v: Option<u64>) -> String {
+    v.map(crate::rsync::format_bytes)
+        .unwrap_or_else(|| "…".into())
+}
+
 fn snap_row(i: usize, s: &SnapRow, selected: usize) -> Row<'static> {
     let sel = i == selected;
     let base = if sel {
@@ -870,8 +978,15 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from(""),
         help_head("Project"),
         help_item("↑↓", "scroll snapshots"),
+        help_item("enter", "browse snapshot files"),
         help_item("b / i / m", "backup / integrity / measure sizes"),
         help_item("c / e", "config / restore command"),
+        Line::from(""),
+        help_head("Snapshot browser"),
+        help_item("enter", "open folder"),
+        help_item("bksp", "parent folder"),
+        help_item("f", "all files / new files only"),
+        help_item("colors", "teal link, pink new, yellow changed folder"),
         Line::from(""),
         help_head("Config"),
         help_item("type", "edit the selected field"),

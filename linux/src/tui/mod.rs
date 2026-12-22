@@ -1,12 +1,15 @@
 mod app;
+mod browse;
 mod draw;
 mod worker;
 
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -25,8 +28,9 @@ use crate::stats::MeasureProgress;
 
 use app::{
     apply_global_field, apply_pair_field, global_field_value, new_pair_id, pair_field_value, App,
-    Screen, GLOBAL_FIELDS, PAIR_FIELDS,
+    BrowseState, Screen, GLOBAL_FIELDS, PAIR_FIELDS,
 };
+use browse::{previous_snapshot, visible_entries, BrowseFilter};
 use worker::{spawn_worker, WorkRequest};
 
 #[derive(Debug, Clone)]
@@ -49,6 +53,44 @@ pub enum WorkEvent {
     QueueDone { message: String },
 }
 
+#[derive(Debug, Clone)]
+enum BrowseRequest {
+    Scan {
+        generation: u64,
+        dest: PathBuf,
+        snapshot: String,
+        previous: Option<String>,
+        rel: PathBuf,
+    },
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+enum BrowseEvent {
+    Listed {
+        generation: u64,
+        entries: Vec<browse::BrowseEntry>,
+    },
+    Sized {
+        generation: u64,
+        name: String,
+        full_bytes: u64,
+        new_bytes: u64,
+        kind: browse::EntryKind,
+    },
+    Progress {
+        generation: u64,
+        files: u64,
+    },
+    Done {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        message: String,
+    },
+}
+
 pub fn run() -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("TUI requires a terminal; use macsync --daemon for the scheduler".into());
@@ -61,10 +103,23 @@ pub fn run() -> Result<(), String> {
     let (evt_tx, evt_rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let _worker = spawn_worker(req_rx, evt_tx, cancel.clone());
+    let (browse_tx, browse_rx) = mpsc::channel();
+    let (browse_evt_tx, browse_evt_rx) = mpsc::channel();
+    let browse_cancel = Arc::new(AtomicBool::new(false));
+    let _browse = spawn_browse(browse_rx, browse_evt_tx, browse_cancel.clone());
 
     let mut terminal = ratatui::init();
     execute!(io::stdout(), EnableMouseCapture).map_err(|e| e.to_string())?;
-    let result = event_loop(&mut terminal, &mut app, &req_tx, &evt_rx, &cancel);
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &req_tx,
+        &evt_rx,
+        &cancel,
+        &browse_tx,
+        &browse_evt_rx,
+        &browse_cancel,
+    );
     execute!(io::stdout(), DisableMouseCapture).ok();
     ratatui::restore();
     set_echo_stdio(true);
@@ -77,10 +132,16 @@ fn event_loop(
     req_tx: &mpsc::Sender<WorkRequest>,
     evt_rx: &mpsc::Receiver<WorkEvent>,
     cancel: &Arc<AtomicBool>,
+    browse_tx: &mpsc::Sender<BrowseRequest>,
+    browse_evt_rx: &mpsc::Receiver<BrowseEvent>,
+    browse_cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     loop {
         while let Ok(ev) = evt_rx.try_recv() {
             app.apply_event(ev);
+        }
+        while let Ok(ev) = browse_evt_rx.try_recv() {
+            apply_browse_event(app, ev);
         }
         if app.last_refresh.elapsed() >= Duration::from_secs(1) {
             app.refresh_cheap();
@@ -92,7 +153,7 @@ fn event_loop(
         if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
             match event::read().map_err(|e| e.to_string())? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if handle_key(app, key, req_tx, cancel)? {
+                    if handle_key(app, key, req_tx, cancel, browse_tx, browse_cancel)? {
                         break;
                     }
                 }
@@ -115,6 +176,8 @@ fn handle_key(
     key: KeyEvent,
     req_tx: &mpsc::Sender<WorkRequest>,
     cancel: &Arc<AtomicBool>,
+    browse_tx: &mpsc::Sender<BrowseRequest>,
+    browse_cancel: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
     let code = key.code;
     if app.restore_cmd.is_some() {
@@ -145,13 +208,14 @@ fn handle_key(
         }
         _ => match app.screen {
             Screen::Home => handle_home(app, code, req_tx),
-            Screen::Project => handle_project(app, code, req_tx),
+            Screen::Project => handle_project(app, code, req_tx, browse_tx, browse_cancel),
             Screen::Daemon => handle_daemon(app, code),
             Screen::Help => {
                 if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
                     app.screen = app.prev_screen;
                 }
             }
+            Screen::Browse => handle_browse(app, code, browse_tx, browse_cancel),
             Screen::Config | Screen::Global => {}
         },
     }
@@ -194,7 +258,13 @@ fn handle_home(app: &mut App, code: KeyCode, req_tx: &mpsc::Sender<WorkRequest>)
     }
 }
 
-fn handle_project(app: &mut App, code: KeyCode, req_tx: &mpsc::Sender<WorkRequest>) {
+fn handle_project(
+    app: &mut App,
+    code: KeyCode,
+    req_tx: &mpsc::Sender<WorkRequest>,
+    browse_tx: &mpsc::Sender<BrowseRequest>,
+    browse_cancel: &Arc<AtomicBool>,
+) {
     match code {
         KeyCode::Esc | KeyCode::Char('q') => app.screen = Screen::Home,
         KeyCode::Down | KeyCode::Char('j') => {
@@ -233,6 +303,7 @@ fn handle_project(app: &mut App, code: KeyCode, req_tx: &mpsc::Sender<WorkReques
             }
         }
         KeyCode::Char('c') => open_config(app),
+        KeyCode::Enter => open_browse(app, browse_tx, browse_cancel),
         KeyCode::Char('e') => {
             if let Some(cmd) = app.restore_command() {
                 let _ = copy_clipboard(&cmd);
@@ -419,11 +490,24 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
                     app.snap_selected += 1;
                 }
             }
+            Screen::Browse => {
+                if let Some(browse) = app.browse.as_mut() {
+                    let visible = visible_entries(&browse.entries, browse.filter);
+                    if browse.selected + 1 < visible.len() {
+                        browse.selected += 1;
+                    }
+                }
+            }
             _ => {}
         },
         MouseEventKind::ScrollUp => match app.screen {
             Screen::Home => app.selected = app.selected.saturating_sub(1),
             Screen::Project => app.snap_selected = app.snap_selected.saturating_sub(1),
+            Screen::Browse => {
+                if let Some(browse) = app.browse.as_mut() {
+                    browse.selected = browse.selected.saturating_sub(1);
+                }
+            }
             _ => {}
         },
         MouseEventKind::Down(MouseButton::Left) => {
@@ -444,12 +528,288 @@ fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
             } else if app.screen == Screen::Project && row >= app.snap_click_row {
                 let idx = app.snap_table.offset() + (row - app.snap_click_row) as usize;
                 if idx < app.snaps.len() {
-                    app.snap_selected = idx;
+                    if app.snap_selected == idx {
+                        // Second click opens the snapshot browser; keyboard Enter does the same.
+                    } else {
+                        app.snap_selected = idx;
+                    }
+                }
+            } else if app.screen == Screen::Browse {
+                if let Some(browse) = app.browse.as_mut() {
+                    if row >= browse.click_row {
+                        let vis = browse.table.offset() + (row - browse.click_row) as usize;
+                        let visible = visible_entries(&browse.entries, browse.filter);
+                        if vis < visible.len() {
+                            browse.selected = vis;
+                        }
+                    }
                 }
             }
         }
         _ => {}
     }
+}
+
+fn open_browse(
+    app: &mut App,
+    browse_tx: &mpsc::Sender<BrowseRequest>,
+    browse_cancel: &Arc<AtomicBool>,
+) {
+    let Some(pair) = app.selected_pair().cloned() else {
+        return;
+    };
+    let Some(snap) = app.snaps.get(app.snap_selected) else {
+        app.flash("Select a snapshot first");
+        return;
+    };
+    let names: Vec<String> = app.snaps.iter().map(|s| s.name.clone()).collect();
+    let previous = previous_snapshot(&names, app.snap_selected);
+    app.browse = Some(BrowseState {
+        snapshot: snap.name.clone(),
+        previous,
+        dest: PathBuf::from(pair.destination),
+        rel: PathBuf::new(),
+        entries: Vec::new(),
+        selected: 0,
+        filter: BrowseFilter::All,
+        loading: true,
+        sizing: false,
+        files_seen: 0,
+        generation: 1,
+        table: ratatui::widgets::TableState::default(),
+        click_row: 0,
+        error: None,
+    });
+    app.screen = Screen::Browse;
+    request_browse_scan(app, browse_tx, browse_cancel);
+}
+
+fn request_browse_scan(
+    app: &mut App,
+    browse_tx: &mpsc::Sender<BrowseRequest>,
+    browse_cancel: &Arc<AtomicBool>,
+) {
+    let Some(browse) = app.browse.as_mut() else {
+        return;
+    };
+    browse_cancel.store(true, Ordering::SeqCst);
+    browse.generation = browse.generation.saturating_add(1);
+    browse.loading = true;
+    browse.sizing = false;
+    browse.files_seen = 0;
+    browse.entries.clear();
+    browse.selected = 0;
+    browse.error = None;
+    let _ = browse_tx.send(BrowseRequest::Cancel);
+    browse_cancel.store(false, Ordering::SeqCst);
+    let _ = browse_tx.send(BrowseRequest::Scan {
+        generation: browse.generation,
+        dest: browse.dest.clone(),
+        snapshot: browse.snapshot.clone(),
+        previous: browse.previous.clone(),
+        rel: browse.rel.clone(),
+    });
+}
+
+fn apply_browse_event(app: &mut App, ev: BrowseEvent) {
+    let Some(browse) = app.browse.as_mut() else {
+        return;
+    };
+    match ev {
+        BrowseEvent::Listed {
+            generation,
+            entries,
+        } if generation == browse.generation => {
+            browse.entries = entries;
+            browse.loading = false;
+            browse.sizing = browse.entries.iter().any(|e| e.is_dir);
+            browse.selected = 0;
+        }
+        BrowseEvent::Sized {
+            generation,
+            name,
+            full_bytes,
+            new_bytes,
+            kind,
+        } if generation == browse.generation => {
+            if let Some(entry) = browse.entries.iter_mut().find(|e| e.name == name) {
+                entry.full_bytes = Some(full_bytes);
+                entry.new_bytes = Some(new_bytes);
+                entry.kind = kind;
+            }
+        }
+        BrowseEvent::Progress { generation, files } if generation == browse.generation => {
+            browse.files_seen = files;
+        }
+        BrowseEvent::Done { generation } if generation == browse.generation => {
+            browse.sizing = false;
+            browse.loading = false;
+        }
+        BrowseEvent::Failed {
+            generation,
+            message,
+        } if generation == browse.generation => {
+            browse.loading = false;
+            browse.sizing = false;
+            browse.error = Some(message);
+        }
+        _ => {}
+    }
+}
+
+fn handle_browse(
+    app: &mut App,
+    code: KeyCode,
+    browse_tx: &mpsc::Sender<BrowseRequest>,
+    browse_cancel: &Arc<AtomicBool>,
+) {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            browse_cancel.store(true, Ordering::SeqCst);
+            let _ = browse_tx.send(BrowseRequest::Cancel);
+            app.browse = None;
+            app.screen = Screen::Project;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(browse) = app.browse.as_mut() {
+                let visible = visible_entries(&browse.entries, browse.filter);
+                if browse.selected + 1 < visible.len() {
+                    browse.selected += 1;
+                }
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(browse) = app.browse.as_mut() {
+                browse.selected = browse.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::Char('f') => {
+            if let Some(browse) = app.browse.as_mut() {
+                browse.filter = match browse.filter {
+                    BrowseFilter::All => BrowseFilter::Modified,
+                    BrowseFilter::Modified => BrowseFilter::All,
+                };
+                browse.selected = 0;
+            }
+        }
+        KeyCode::Enter | KeyCode::Right => {
+            let next = app.browse.as_ref().and_then(|browse| {
+                let visible = visible_entries(&browse.entries, browse.filter);
+                let idx = *visible.get(browse.selected)?;
+                let entry = browse.entries.get(idx)?;
+                if entry.is_dir {
+                    Some(browse.rel.join(&entry.name))
+                } else {
+                    None
+                }
+            });
+            if let Some(rel) = next {
+                if let Some(browse) = app.browse.as_mut() {
+                    browse.rel = rel;
+                }
+                request_browse_scan(app, browse_tx, browse_cancel);
+            }
+        }
+        KeyCode::Backspace | KeyCode::Left => {
+            let go_up = app
+                .browse
+                .as_ref()
+                .map(|b| !b.rel.as_os_str().is_empty())
+                .unwrap_or(false);
+            if go_up {
+                if let Some(browse) = app.browse.as_mut() {
+                    browse.rel.pop();
+                }
+                request_browse_scan(app, browse_tx, browse_cancel);
+            } else {
+                browse_cancel.store(true, Ordering::SeqCst);
+                app.browse = None;
+                app.screen = Screen::Project;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spawn_browse(
+    req_rx: mpsc::Receiver<BrowseRequest>,
+    evt_tx: mpsc::Sender<BrowseEvent>,
+    cancel: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while let Ok(req) = req_rx.recv() {
+            match req {
+                BrowseRequest::Cancel => {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                BrowseRequest::Scan {
+                    generation,
+                    dest,
+                    snapshot,
+                    previous,
+                    rel,
+                } => {
+                    cancel.store(false, Ordering::SeqCst);
+                    let snap_root = dest.join(&snapshot);
+                    let prev_root = previous.as_ref().map(|p| dest.join(p));
+                    match browse::list_level(&snap_root, prev_root.as_deref(), &rel) {
+                        Ok(entries) => {
+                            let dirs: Vec<String> = entries
+                                .iter()
+                                .filter(|e| e.is_dir)
+                                .map(|e| e.name.clone())
+                                .collect();
+                            let _ = evt_tx.send(BrowseEvent::Listed {
+                                generation,
+                                entries,
+                            });
+                            for name in dirs {
+                                if cancel.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let child = if rel.as_os_str().is_empty() {
+                                    PathBuf::from(&name)
+                                } else {
+                                    rel.join(&name)
+                                };
+                                let evt = evt_tx.clone();
+                                match browse::size_folder(
+                                    &snap_root,
+                                    prev_root.as_deref(),
+                                    &child,
+                                    &cancel,
+                                    |files| {
+                                        let _ = evt.send(BrowseEvent::Progress {
+                                            generation,
+                                            files,
+                                        });
+                                    },
+                                ) {
+                                    Ok((full_bytes, new_bytes, kind)) => {
+                                        let _ = evt_tx.send(BrowseEvent::Sized {
+                                            generation,
+                                            name,
+                                            full_bytes,
+                                            new_bytes,
+                                            kind,
+                                        });
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = evt_tx.send(BrowseEvent::Done { generation });
+                        }
+                        Err(message) => {
+                            let _ = evt_tx.send(BrowseEvent::Failed {
+                                generation,
+                                message,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn start_backup(app: &mut App, req_tx: &mpsc::Sender<WorkRequest>, all: bool) {

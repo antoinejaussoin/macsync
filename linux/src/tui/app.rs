@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, FolderPair, KeepYearly};
@@ -14,6 +14,8 @@ use crate::state::{AppState, PairStats};
 use crate::stats::{reconcile_cache, MeasureProgress};
 use ratatui::widgets::TableState;
 
+use super::browse::{BrowseEntry, BrowseFilter};
+
 use super::worker::QueueItem;
 use super::WorkEvent;
 
@@ -25,6 +27,24 @@ pub enum Screen {
     Global,
     Daemon,
     Help,
+    Browse,
+}
+
+pub struct BrowseState {
+    pub snapshot: String,
+    pub previous: Option<String>,
+    pub dest: PathBuf,
+    pub rel: PathBuf,
+    pub entries: Vec<BrowseEntry>,
+    pub selected: usize,
+    pub filter: BrowseFilter,
+    pub loading: bool,
+    pub sizing: bool,
+    pub files_seen: u64,
+    pub generation: u64,
+    pub table: TableState,
+    pub click_row: u16,
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -70,6 +90,7 @@ pub struct App {
     pub snap_table: TableState,
     /// Terminal row of the first visible snapshot entry, for mouse clicks.
     pub snap_click_row: u16,
+    pub browse: Option<BrowseState>,
     pub log_tail: String,
     pub flash: String,
     pub flash_until: Option<Instant>,
@@ -109,6 +130,7 @@ impl App {
             snaps: Vec::new(),
             snap_table: TableState::default(),
             snap_click_row: 0,
+            browse: None,
             log_tail: String::new(),
             flash: String::new(),
             flash_until: None,
