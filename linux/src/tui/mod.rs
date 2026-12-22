@@ -303,6 +303,9 @@ fn handle_project(
                     return;
                 }
                 app.job_running = true;
+                app.job_kind = "measure".into();
+                app.job_pair = row.id.clone();
+                app.measure_progress = None;
                 let _ = req_tx.send(WorkRequest::Measure {
                     pair_id: row.id.clone(),
                 });

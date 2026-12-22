@@ -366,6 +366,10 @@ impl App {
         }
     }
 
+    pub fn measuring_pair(&self, pair_id: &str) -> bool {
+        self.job_running && self.job_kind == "measure" && self.job_pair == pair_id
+    }
+
     pub fn restore_command(&self) -> Option<String> {
         let pair = self.selected_pair()?;
         let snap = self.snaps.get(self.snap_selected)?;

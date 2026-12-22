@@ -57,7 +57,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     draw_footer(frame, chunks[2], app);
 
-    if app.job_running || app.queue_running.is_some() {
+    if app.queue_running.is_some() || (app.job_running && app.job_kind != "measure") {
         draw_progress(frame, area, app);
     }
     if app.help && app.screen != Screen::Help {
@@ -310,7 +310,7 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
                 Cell::from(r.next_backup.clone().unwrap_or_else(|| "manual".into()))
                     .style(tint(base, selected, TEAL)),
                 Cell::from(format_opt_bytes(r.free_bytes)).style(tint(base, selected, ORANGE)),
-                Cell::from(unique_label(r)).style(tint(base, selected, PINK)),
+                Cell::from(unique_label(r, app)).style(tint(base, selected, PINK)),
             ])
         } else {
             Row::new(vec![
@@ -332,7 +332,7 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
             Constraint::Percentage(20),
             Constraint::Percentage(16),
             Constraint::Length(10),
-            Constraint::Length(12),
+            Constraint::Length(15),
         ]
     } else {
         vec![
@@ -358,7 +358,10 @@ fn tint(base: Style, selected: bool, color: Color) -> Style {
     }
 }
 
-fn unique_label(r: &PairRow) -> String {
+fn unique_label(r: &PairRow, app: &App) -> String {
+    if app.measuring_pair(&r.id) {
+        return "in progress…".into();
+    }
     match (r.cached_total, r.cached_partial) {
         (Some(n), true) => format!("{}+", format_opt_bytes(Some(n))),
         (Some(n), false) => format_opt_bytes(Some(n)),
@@ -524,7 +527,7 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(format_opt_bytes(row.free_bytes), Style::default().fg(ORANGE)),
             Span::raw("    "),
             label("unique "),
-            Span::styled(unique_label(&row), Style::default().fg(PINK)),
+            Span::styled(unique_label(&row, app), Style::default().fg(PINK)),
         ]),
         Line::from(vec![
             label("schedule "),
@@ -546,9 +549,23 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
         chunks[0],
     );
 
-    let snap_rows = app.snaps.iter().enumerate().map(|(i, s)| snap_row(i, s, app.snap_selected));
+    let measuring = app
+        .selected_pair()
+        .map(|p| app.measuring_pair(&p.id))
+        .unwrap_or(false);
+    let snap_rows = app
+        .snaps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| snap_row(i, s, app.snap_selected, measuring));
     let selected_label = if app.snaps.is_empty() {
         " Snapshots  (unique size after Measure) ".to_string()
+    } else if measuring {
+        format!(
+            " Snapshots  {}/{}  measuring unique sizes… ",
+            app.snap_selected + 1,
+            app.snaps.len()
+        )
     } else {
         format!(
             " Snapshots  {}/{}  (↑↓ scroll) ",
@@ -562,7 +579,7 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
             Constraint::Length(20),
             Constraint::Length(8),
             Constraint::Length(8),
-            Constraint::Length(12),
+            Constraint::Length(15),
             Constraint::Length(10),
         ],
     )
@@ -694,7 +711,7 @@ fn size_label(v: Option<u64>) -> String {
         .unwrap_or_else(|| "…".into())
 }
 
-fn snap_row(i: usize, s: &SnapRow, selected: usize) -> Row<'static> {
+fn snap_row(i: usize, s: &SnapRow, selected: usize, measuring: bool) -> Row<'static> {
     let sel = i == selected;
     let base = if sel {
         Style::default().fg(SEL_FG).bg(SEL_BG)
@@ -708,10 +725,13 @@ fn snap_row(i: usize, s: &SnapRow, selected: usize) -> Row<'static> {
     } else {
         Style::default().fg(WARN).bg(PANEL).add_modifier(Modifier::BOLD)
     };
-    let size = s
-        .unique_bytes
-        .map(|n| format_opt_bytes(Some(n)))
-        .unwrap_or_else(|| "—".into());
+    let size = if measuring {
+        "in progress…".into()
+    } else {
+        s.unique_bytes
+            .map(|n| format_opt_bytes(Some(n)))
+            .unwrap_or_else(|| "—".into())
+    };
     Row::new(vec![
         Cell::from(s.name.clone()).style(base.add_modifier(Modifier::BOLD)),
         Cell::from(if s.is_latest { "latest" } else { "" }).style(if sel {
