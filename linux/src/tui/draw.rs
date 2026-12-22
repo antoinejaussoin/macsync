@@ -80,6 +80,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(confirm) = &app.confirm_delete {
         draw_confirm_delete(frame, area, confirm);
     }
+    if app.confirm_uninstall {
+        draw_confirm_uninstall(frame, area, app);
+    }
 }
 
 fn panel(title: impl Into<String>, border: Color) -> Block<'static> {
@@ -294,7 +297,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("esc", "back"),
         ],
         Screen::Daemon => {
-            let mut keys = vec![("R", "reload")];
+            let mut keys = vec![("i", "install"), ("u", "uninstall"), ("R", "reload")];
             if job_view {
                 keys.push(job_key);
             }
@@ -1032,8 +1035,30 @@ fn draw_daemon(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(" not running ", Style::default().fg(TEXT).bg(KEY_BG)),
         ]),
     };
+    let service_line = if app.service_installed {
+        Line::from(vec![
+            label("Service  "),
+            Span::styled(
+                format!(" installed ({}) ", app.service_backend),
+                Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            label("Service  "),
+            Span::styled(
+                format!(" not installed ({}) ", app.service_backend),
+                Style::default().fg(TEXT).bg(KEY_BG),
+            ),
+        ])
+    };
     let mut lines = vec![
         daemon_line,
+        service_line,
+        Line::from(vec![
+            label("Unit     "),
+            Span::styled(app.service_path.clone(), Style::default().fg(LABEL)),
+        ]),
         Line::from(vec![
             label("Last tick  "),
             Span::styled(
@@ -1091,14 +1116,15 @@ fn draw_daemon(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "  systemctl --user reload macsync",
-            Style::default().fg(ACCENT),
-        )));
-        lines.push(Line::from(Span::styled(
-            "  or press R to SIGHUP the daemon pid",
+            "  press R to SIGHUP the daemon pid",
             Style::default().fg(TEAL),
         )));
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "i install and start the user service    u uninstall    R reload config",
+        Style::default().fg(LABEL),
+    )));
     lines.push(Line::from(""));
     for row in &app.rows {
         lines.push(Line::from(vec![
@@ -1140,7 +1166,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup = centered(area, 72, 26);
+    let popup = centered(area, 72, 32);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(help_lines())
@@ -1158,6 +1184,11 @@ fn help_lines() -> Vec<Line<'static>> {
         help_item("enter", "open project"),
         help_item("b / B", "backup one / all enabled"),
         help_item("d / g", "daemon view / settings"),
+        Line::from(""),
+        help_head("Daemon"),
+        help_item("i", "install and start the user service"),
+        help_item("u", "uninstall the user service"),
+        help_item("R", "reload daemon config"),
         Line::from(""),
         help_head("Project"),
         help_item("↑↓", "scroll snapshots"),
@@ -1406,6 +1437,54 @@ fn draw_confirm_delete(frame: &mut Frame, area: Rect, confirm: &super::app::Conf
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .block(panel(" Delete snapshot ", BAD)),
+        popup,
+    );
+}
+
+fn draw_confirm_uninstall(frame: &mut Frame, area: Rect, app: &App) {
+    let popup = centered(area, 70, 10);
+    frame.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Uninstall the daemon service?",
+            Style::default().fg(BAD).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "This stops the scheduler and removes the {} unit.",
+                app.service_backend
+            ),
+            Style::default().fg(TEXT),
+        )),
+        Line::from(Span::styled(
+            app.service_path.clone(),
+            Style::default().fg(LABEL),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " y / enter ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(BAD)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" uninstall    ", Style::default().fg(TEXT)),
+            Span::styled(
+                " esc / n ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(DIM)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" cancel", Style::default().fg(TEXT)),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(panel(" Uninstall daemon ", BAD)),
         popup,
     );
 }

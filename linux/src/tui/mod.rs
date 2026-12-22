@@ -23,6 +23,7 @@ use crate::config::{FolderPair, RetentionPolicy};
 use crate::lock::signal_daemon_reload;
 use crate::logutil::{ensure_data_dirs, set_echo_stdio};
 use crate::paths::config_path;
+use crate::service::{install_daemon, uninstall_daemon};
 use crate::rsync::TransferProgress;
 use crate::stats::MeasureProgress;
 
@@ -184,6 +185,9 @@ fn handle_key(
     let code = key.code;
     if app.confirm_delete.is_some() {
         return handle_confirm_delete(app, code, req_tx);
+    }
+    if app.confirm_uninstall {
+        return handle_confirm_uninstall(app, code);
     }
     if app.restore_cmd.is_some() {
         if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
@@ -518,8 +522,42 @@ fn handle_daemon(app: &mut App, code: KeyCode) {
             }
             Err(e) => app.flash(e),
         },
+        KeyCode::Char('i') => match install_daemon() {
+            Ok(msg) => {
+                app.refresh_cheap();
+                app.flash(msg);
+            }
+            Err(e) => app.flash(e),
+        },
+        KeyCode::Char('u') => {
+            if app.service_installed {
+                app.confirm_uninstall = true;
+            } else {
+                app.flash("Daemon service is not installed");
+            }
+        }
         _ => {}
     }
+}
+
+fn handle_confirm_uninstall(app: &mut App, code: KeyCode) -> Result<bool, String> {
+    match code {
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+            app.confirm_uninstall = false;
+        }
+        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+            app.confirm_uninstall = false;
+            match uninstall_daemon() {
+                Ok(msg) => {
+                    app.refresh_cheap();
+                    app.flash(msg);
+                }
+                Err(e) => app.flash(e),
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
 }
 
 fn handle_edit_key(app: &mut App, code: KeyCode) -> Result<bool, String> {
@@ -546,7 +584,7 @@ fn handle_edit_key(app: &mut App, code: KeyCode) -> Result<bool, String> {
 }
 
 fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
-    if app.confirm_delete.is_some() || app.restore_cmd.is_some() {
+    if app.confirm_delete.is_some() || app.confirm_uninstall || app.restore_cmd.is_some() {
         return;
     }
     match mouse.kind {

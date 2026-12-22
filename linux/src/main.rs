@@ -11,6 +11,7 @@ mod progress;
 mod retention;
 mod rsync;
 mod schedule;
+mod service;
 mod state;
 mod stats;
 mod tui;
@@ -26,11 +27,13 @@ fn usage() -> String {
 macsync — dated, hard-linked rsync snapshots
 
 Usage:
-  macsync                 Open the TUI
-  macsync --interactive   Open the TUI
-  macsync --daemon        Run the scheduler in the foreground
-  macsync --help          Print this help and a config example
-  macsync --test-notify   Send a test ntfy.sh notification and exit
+  macsync                     Open the TUI
+  macsync --interactive       Open the TUI
+  macsync --daemon            Run the scheduler in the foreground
+  macsync --install-daemon    Install and start the user service
+  macsync --uninstall-daemon  Stop and remove the user service
+  macsync --help              Print this help and a config example
+  macsync --test-notify       Send a test ntfy.sh notification and exit
 
 Any other argument prints this text on stderr and exits with status 2.
 
@@ -84,6 +87,32 @@ fn main() {
         Some("--help") | Some("-h") => {
             print!("{}", usage());
             std::process::exit(0);
+        }
+        Some("--install-daemon") => {
+            if args.next().is_some() {
+                eprint!("{}", usage());
+                std::process::exit(2);
+            }
+            match service::install_daemon() {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("macsync: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--uninstall-daemon") => {
+            if args.next().is_some() {
+                eprint!("{}", usage());
+                std::process::exit(2);
+            }
+            match service::uninstall_daemon() {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("macsync: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Some("--test-notify") => {
             if args.next().is_some() {

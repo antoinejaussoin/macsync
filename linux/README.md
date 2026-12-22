@@ -2,7 +2,7 @@
 
 `macsync` keeps dated snapshots of folders with rsync and hard links (`--link-dest`). Unchanged files share disk blocks, the same idea as Time Machine.
 
-Running `macsync` with no arguments opens the TUI. The scheduler is `macsync --daemon`. On Linux that daemon is meant to run as **your** user via a systemd **user** service.
+Running `macsync` with no arguments opens the TUI. The scheduler is `macsync --daemon`. That daemon runs as **your** user: a systemd user service on Linux, or a LaunchAgent on macOS. Install or uninstall it from the TUI daemon screen.
 
 Sources may be a local folder or `user@host:path`. Destinations are always a local snapshot root.
 
@@ -109,6 +109,7 @@ Useful keys:
 | `e` | Show and copy a restore `rsync` command |
 | `d` | Delete the selected snapshot (asks for confirmation) |
 | `d` | Daemon view |
+| `i` / `u` | On the daemon screen: install or uninstall the user service |
 | `x` | Cancel the current job and clear the TUI queue |
 | `J` | Maximize or minimize the job view |
 | `esc` | Minimize the job view, or go back |
@@ -131,9 +132,22 @@ scripts/deploy-linux.sh
 
 That builds a Linux release binary, copies **only** the binary to `/home/antoine/macsync/macsync`, updates the user unit to `macsync --daemon` if needed, and restarts the daemon. It never modifies or deletes `config.toml`. Override with `LINUX_HOST` and `LINUX_REMOTE_DIR`.
 
-## Daemon (Linux systemd)
+## Daemon
 
-`make deploy-linux` copies `macsync`, a `Makefile`, and `config.example.toml` into `/home/antoine/macsync/` (override with `LINUX_REMOTE_DIR`). On the Linux box:
+The scheduler is `macsync --daemon`. From the TUI, press `d` then `i` to install and start the user service, or `u` to uninstall it. The same actions are available as:
+
+```bash
+macsync --install-daemon
+macsync --uninstall-daemon
+```
+
+Install writes a user-level service that starts **this** binary with `--daemon`, then starts it. Add at least one project and save before installing.
+
+On Linux the service is a systemd user unit at `~/.config/systemd/user/macsync.service`. Install tries `loginctl enable-linger` so the daemon can keep running after logout.
+
+On macOS the service is a LaunchAgent at `~/Library/LaunchAgents/com.macsync.daemon.plist`. Logs go to `<data-dir>/logs/daemon.log`.
+
+`make deploy-linux` copies `macsync`, a `Makefile`, and `config.example.toml` into `/home/antoine/macsync/` (override with `LINUX_REMOTE_DIR`). On the Linux box you can still install with Make:
 
 ```bash
 cd ~/macsync
@@ -141,7 +155,7 @@ cp -n config.example.toml config.toml   # once, then edit
 make install-service                    # linger + systemd --user unit + enable --now
 ```
 
-The unit starts `macsync --daemon`. If you installed an older unit that ran bare `macsync`, reinstall the service or change `ExecStart`.
+If you installed an older unit that ran bare `macsync`, reinstall the service or change `ExecStart`.
 
 ```bash
 systemctl --user status macsync

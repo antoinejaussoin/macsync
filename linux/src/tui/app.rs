@@ -7,6 +7,7 @@ use crate::fsinfo::free_bytes;
 use crate::lock::{daemon_status, read_job, JobInfo};
 use crate::notify::destination_ok;
 use crate::paths::{config_path, log_file, state_path};
+use crate::service::service_info;
 use crate::retention::{
     latest_snapshot_name, list_snapshots, replacement_latest, retention_plan,
 };
@@ -121,12 +122,16 @@ pub struct App {
     pub daemon_job: Option<JobInfo>,
     pub daemon_pid: Option<u32>,
     pub daemon_alive: bool,
+    pub service_installed: bool,
+    pub service_backend: String,
+    pub service_path: String,
     pub config_dirty_reload: bool,
     pub edit_field: usize,
     pub edit_buffer: String,
     pub editing: bool,
     pub restore_cmd: Option<String>,
     pub confirm_delete: Option<ConfirmDelete>,
+    pub confirm_uninstall: bool,
     pub last_refresh: Instant,
     pub status_line: String,
 }
@@ -165,12 +170,16 @@ impl App {
             daemon_job: None,
             daemon_pid: None,
             daemon_alive: false,
+            service_installed: false,
+            service_backend: String::new(),
+            service_path: String::new(),
             config_dirty_reload: false,
             edit_field: 0,
             edit_buffer: String::new(),
             editing: false,
             restore_cmd: None,
             confirm_delete: None,
+            confirm_uninstall: false,
             last_refresh: Instant::now() - Duration::from_secs(10),
             status_line: String::new(),
         };
@@ -207,6 +216,10 @@ impl App {
         self.daemon_pid = pid;
         self.daemon_alive = alive;
         self.daemon_job = read_job();
+        let service = service_info();
+        self.service_installed = service.installed;
+        self.service_backend = service.backend.to_string();
+        self.service_path = service.unit_path.display().to_string();
 
         let mut rows = Vec::new();
         let mut cache_changed = false;
