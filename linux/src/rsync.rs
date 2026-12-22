@@ -168,6 +168,7 @@ pub fn backup_arguments(p: &BackupArgParams<'_>) -> Vec<String> {
         "--info=stats2,progress2".into(),
     ];
     append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
+    append_xattr_filters(&mut args);
     if p.read_only {
         args.push("--chmod=Fa-w".into());
     }
@@ -199,6 +200,7 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
         "--out-format=%i|%n".into(),
     ];
     append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
+    append_xattr_filters(&mut args);
     if p.read_only {
         args.push("--chmod=Fa-w".into());
     }
@@ -206,6 +208,14 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
     args.push(with_trailing_slash(p.source));
     args.push(with_trailing_slash(p.snapshot));
     args
+}
+
+/// Skip Mac resource forks that Linux ext4 cannot store, while keeping other
+/// user xattrs. Any `-x` filter disables rsync's default namespace rules, so
+/// the user-namespace rule has to be restated.
+fn append_xattr_filters(args: &mut Vec<String>) {
+    args.push("--filter=-x user.com.apple.ResourceFork".into());
+    args.push("--filter=-x! user.*".into());
 }
 
 fn append_remote_transport(
@@ -442,6 +452,8 @@ mod tests {
             remote_rsync_path: "/opt/homebrew/bin/rsync",
         });
         assert_eq!(args[0], "-aHAX");
+        assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
+        assert!(args.contains(&"--filter=-x! user.*".to_string()));
         assert!(args.contains(&"--delete".to_string()));
         assert!(args.contains(&"--chmod=Fa-w".to_string()));
         assert!(args.contains(&"--exclude=.DS_Store".to_string()));
@@ -471,6 +483,7 @@ mod tests {
         assert!(args.contains(&"--dry-run".to_string()));
         assert!(args.contains(&"--checksum".to_string()));
         assert!(args.contains(&"--out-format=%i|%n".to_string()));
+        assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--link-dest")));
         assert!(!args.iter().any(|a| a.starts_with("--rsync-path=")));
     }
