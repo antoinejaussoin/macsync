@@ -146,6 +146,9 @@ fn event_loop(
         if app.last_refresh.elapsed() >= Duration::from_secs(1) {
             app.refresh_cheap();
         }
+        if app.job_running {
+            app.refresh_job_log();
+        }
         terminal
             .draw(|f| draw::draw(f, app))
             .map_err(|e| e.to_string())?;

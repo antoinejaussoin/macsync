@@ -581,7 +581,8 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, chunks[1], &mut app.snap_table);
     app.snap_click_row = chunks[1].y.saturating_add(2);
 
-    let log_lines = color_log(&app.log_tail);
+    let log_height = chunks[2].height.saturating_sub(2) as usize;
+    let log_lines = color_log(&app.log_tail, log_height);
     frame.render_widget(
         Paragraph::new(log_lines)
             .wrap(Wrap { trim: false })
@@ -742,9 +743,10 @@ fn status_span(v: Option<bool>) -> Span<'static> {
     }
 }
 
-fn color_log(tail: &str) -> Vec<Line<'static>> {
+fn color_log(tail: &str, max_lines: usize) -> Vec<Line<'static>> {
     let lines: Vec<&str> = tail.lines().collect();
-    let start = lines.len().saturating_sub(200);
+    let keep = max_lines.max(1);
+    let start = lines.len().saturating_sub(keep);
     lines[start..]
         .iter()
         .map(|line| {
@@ -757,7 +759,7 @@ fn color_log(tail: &str) -> Vec<Line<'static>> {
             } else if line.contains("[INFO]") {
                 Style::default().fg(TEXT)
             } else {
-                Style::default().fg(LABEL)
+                Style::default().fg(TEXT)
             };
             Line::from(Span::styled((*line).to_string(), style))
         })
@@ -1022,9 +1024,15 @@ fn help_item(key: &str, desc: &str) -> Line<'static> {
 }
 
 fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
-    let popup = centered(area, 70, 12);
+    let popup = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2).max(20),
+        height: area.height.saturating_sub(2).max(8),
+    };
     frame.render_widget(Clear, popup);
-    let mut lines = vec![Line::from(vec![
+
+    let mut header = vec![
         Span::styled(
             format!(" {} ", app.job_kind),
             Style::default()
@@ -1034,15 +1042,14 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
         ),
         Span::raw(" "),
         Span::styled(app.job_pair.clone(), Style::default().fg(ACCENT)),
-    ])];
+    ];
     if let Some(p) = &app.backup_progress {
-        lines.push(Line::from(Span::styled(
-            p.summary_line(),
-            Style::default().fg(TEAL),
-        )));
+        header.push(Span::raw("  "));
+        header.push(Span::styled(p.summary_line(), Style::default().fg(TEAL)));
     }
     if let Some(p) = &app.measure_progress {
-        lines.push(Line::from(Span::styled(
+        header.push(Span::raw("  "));
+        header.push(Span::styled(
             format!(
                 "measuring {}  files {}  ({}/{})",
                 p.snapshot,
@@ -1051,38 +1058,37 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
                 p.snapshots_total.max(1)
             ),
             Style::default().fg(PINK),
-        )));
+        ));
     }
     if let Some(run) = &app.queue_running {
-        lines.push(Line::from(Span::styled(
-            format!("running  {} ({})", run.pair_id, run.status),
+        header.push(Span::styled(
+            format!("  running {}", run.pair_id),
             Style::default().fg(WARN),
-        )));
+        ));
     }
-    for item in &app.queue_waiting {
-        lines.push(Line::from(Span::styled(
-            format!("queued   {} {}", item.pair_name, item.kind),
+    if !app.queue_waiting.is_empty() {
+        header.push(Span::styled(
+            format!("  queued {}", app.queue_waiting.len()),
             Style::default().fg(PURPLE),
-        )));
+        ));
     }
-    for item in app.queue_finished.iter().rev().take(4) {
-        let color = if item.status.starts_with("ok") { OK } else { BAD };
-        lines.push(Line::from(Span::styled(
-            format!("done     {} {}", item.pair_id, item.status),
-            Style::default().fg(color),
-        )));
-    }
-    lines.push(Line::from(Span::styled(
-        "x cancel",
-        Style::default().fg(LABEL),
-    )));
+    header.push(Span::styled("   x cancel", Style::default().fg(LABEL)));
+
     let block = panel(" Job ", WARN);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
         .split(inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(header)).style(Style::default().bg(PANEL).fg(TEXT)),
+        chunks[0],
+    );
     let pct = app
         .backup_progress
         .as_ref()
@@ -1096,11 +1102,13 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(Color::Black).add_modifier(Modifier::BOLD),
             ))
             .gauge_style(Style::default().fg(ACCENT).bg(KEY_BG)),
-        chunks[0],
-    );
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(PANEL).fg(TEXT)),
         chunks[1],
+    );
+    let log_height = chunks[2].height as usize;
+    let log_lines = color_log(&app.job_log, log_height);
+    frame.render_widget(
+        Paragraph::new(log_lines).style(Style::default().bg(PANEL).fg(TEXT)),
+        chunks[2],
     );
 }
 

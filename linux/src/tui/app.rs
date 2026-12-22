@@ -92,6 +92,7 @@ pub struct App {
     pub snap_click_row: u16,
     pub browse: Option<BrowseState>,
     pub log_tail: String,
+    pub job_log: String,
     pub flash: String,
     pub flash_until: Option<Instant>,
     pub help: bool,
@@ -132,6 +133,7 @@ impl App {
             snap_click_row: 0,
             browse: None,
             log_tail: String::new(),
+            job_log: String::new(),
             flash: String::new(),
             flash_until: None,
             help: false,
@@ -290,15 +292,20 @@ impl App {
         self.log_tail = tail_file(&log_file(&pair.id), 48 * 1024);
     }
 
+    pub fn refresh_job_log(&mut self) {
+        if self.job_pair.is_empty() {
+            return;
+        }
+        self.job_log = tail_file(&log_file(&self.job_pair), 96 * 1024);
+    }
+
     pub fn apply_event(&mut self, ev: WorkEvent) {
         match ev {
             WorkEvent::BackupProgress(p) => self.backup_progress = Some(p),
             WorkEvent::MeasureProgress(p) => self.measure_progress = Some(p),
-            WorkEvent::LogLine(line) => {
-                if !self.log_tail.is_empty() {
-                    self.log_tail.push('\n');
-                }
-                self.log_tail.push_str(&line);
+            WorkEvent::LogLine(_) => {
+                // The on-disk log already has timestamped lines. Mixing live
+                // undated channel lines with the file tail made the log flicker.
             }
             WorkEvent::Status(s) => {
                 self.status_line = s.clone();
@@ -310,6 +317,7 @@ impl App {
                 self.job_kind = kind;
                 self.backup_progress = None;
                 self.measure_progress = None;
+                self.refresh_job_log();
             }
             WorkEvent::JobFinished {
                 pair_id,
@@ -379,7 +387,13 @@ fn tail_file(path: &Path, max_bytes: usize) -> String {
         return String::new();
     };
     let slice = if data.len() > max_bytes {
-        &data[data.len() - max_bytes..]
+        let start = data.len() - max_bytes;
+        let start = data[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| start + i + 1)
+            .unwrap_or(start);
+        &data[start..]
     } else {
         &data
     };
