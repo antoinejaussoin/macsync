@@ -212,12 +212,13 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
     args
 }
 
-/// Skip Mac resource forks that Linux ext4 cannot store, while keeping other
-/// user xattrs. Any `-x` filter disables rsync's default namespace rules, so
-/// the user-namespace rule has to be restated.
+/// Skip Mac resource forks that Linux ext4 cannot store. macOS names the
+/// attribute `com.apple.ResourceFork`; Linux stores it as
+/// `user.com.apple.ResourceFork`. Other xattrs such as
+/// `com.apple.provenance` must stay, or `--link-dest` recopies the file.
 fn append_xattr_filters(args: &mut Vec<String>) {
+    args.push("--filter=-x com.apple.ResourceFork".into());
     args.push("--filter=-x user.com.apple.ResourceFork".into());
-    args.push("--filter=-x! user.*".into());
 }
 
 fn append_remote_transport(
@@ -455,8 +456,9 @@ mod tests {
             remote_rsync_path: "/opt/homebrew/bin/rsync",
         });
         assert_eq!(args[0], "-aHAX");
+        assert!(args.contains(&"--filter=-x com.apple.ResourceFork".to_string()));
         assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
-        assert!(args.contains(&"--filter=-x! user.*".to_string()));
+        assert!(!args.iter().any(|a| a.contains("-x!")));
         assert!(args.contains(&"--delete".to_string()));
         assert!(args.contains(&"--outbuf=L".to_string()));
         assert!(args.contains(&"--chmod=Fa-w".to_string()));
@@ -487,7 +489,9 @@ mod tests {
         assert!(args.contains(&"--dry-run".to_string()));
         assert!(args.contains(&"--checksum".to_string()));
         assert!(args.contains(&"--out-format=%i|%n".to_string()));
+        assert!(args.contains(&"--filter=-x com.apple.ResourceFork".to_string()));
         assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
+        assert!(!args.iter().any(|a| a.contains("-x!")));
         assert!(!args.iter().any(|a| a.starts_with("--link-dest")));
         assert!(!args.iter().any(|a| a.starts_with("--rsync-path=")));
     }
