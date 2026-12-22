@@ -1,22 +1,5 @@
-# Swift Package Manager
-.build/
-.swiftpm/
-
-# Xcode
-DerivedData/
-*.xcuserstate
-*.xcodeproj/xcuserdata/
-*.xcworkspace/xcuserdata/
-*.hmap
-*.dSYM
-*.dSYM.zip
-
-# App bundle
-dist/
-
 # Rust build output
 target/
-linux/target/
 
 # macOS
 .DS_Store

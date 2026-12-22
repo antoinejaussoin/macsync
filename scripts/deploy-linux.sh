@@ -4,13 +4,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LINUX_DIR="$ROOT/linux"
 HOST="${LINUX_HOST:-prunes}"
 REMOTE_DIR="${LINUX_REMOTE_DIR:-/home/antoine/macsync}"
 TARGET="${LINUX_TARGET:-x86_64-unknown-linux-gnu}"
-# Always build into linux/target, even if the caller has CARGO_TARGET_DIR set.
+# Always build into ./target, even if the caller has CARGO_TARGET_DIR set.
 unset CARGO_TARGET_DIR
-BIN="$LINUX_DIR/target/$TARGET/release/macsync"
+BIN="$ROOT/target/$TARGET/release/macsync"
 REMOTE_BIN="$REMOTE_DIR/macsync"
 REMOTE_NEW="$REMOTE_DIR/macsync.new"
 
@@ -30,7 +29,7 @@ need rustup
 
 if [[ "$(uname -s)" == Darwin ]]; then
 	need zig
-	export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$LINUX_DIR/scripts/zig-cc"
+	export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$ROOT/scripts/zig-cc"
 fi
 
 rustup target list --installed | grep -qx "$TARGET" \
@@ -38,7 +37,7 @@ rustup target list --installed | grep -qx "$TARGET" \
 
 echo "==> Building release $TARGET"
 (
-	cd "$LINUX_DIR"
+	cd "$ROOT"
 	cargo build --release --target "$TARGET"
 )
 [[ -x "$BIN" ]] || die "build did not produce $BIN"

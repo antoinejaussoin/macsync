@@ -71,7 +71,7 @@ pub struct Decision {
     pub keep: bool,
 }
 
-/// Mirrors Swift `retentionPlan`: newest first; always keep `latest`; tier buckets.
+/// Newest first; always keep `latest`; tier buckets.
 pub fn retention_plan(
     snapshots: &[(String, NaiveDateTime)],
     policy: &RetentionPolicy,
