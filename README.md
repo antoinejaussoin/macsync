@@ -1,6 +1,6 @@
 # macsync
 
-MacSync is a menu-bar app for macOS that keeps dated snapshots of folders using
+MacSync is a menu-bar app for macOS, built with SwiftUI, that keeps dated snapshots of folders using
 [rsync](https://rsync.samba.org/) from Homebrew. Each run creates a complete,
 browsable copy of the source folder; files that did not change are hard-linked
 to the previous snapshot, so a snapshot only costs the space of what changed
@@ -26,9 +26,8 @@ to the previous snapshot, so a snapshot only costs the space of what changed
 ## Requirements
 
 - macOS 13 or newer.
-- Homebrew rsync 3.1 or newer: `brew install rsync`. Apple's `/usr/bin/rsync` (openrsync) is not used.
 - A destination formatted as APFS or Mac OS Extended. exFAT and FAT have no hard links and are refused.
-- Rust (stable) to build.
+- Swift 5.9 or newer (Xcode 15 or newer) to build. The bundle script downloads and compiles rsync 3.5.1, linked only to macOS system libraries, and puts it in the app. Apple's `/usr/bin/rsync` (openrsync) is not used. `swift test` and `swift run` still use Homebrew rsync when you have not built the app.
 
 ## Build and install
 
@@ -72,7 +71,8 @@ SIGN_IDENTITY="Apple Development: you@example.com (TEAMID)" scripts/bundle.sh --
    ```
 
    `-aHAX` keeps permissions, times, symlinks, hard links, ACLs and extended attributes.
-4. On success (exit 0, or 24 when files vanished mid-copy) renames the folder to its stamp, points `latest` at it, applies retention, then locks the new snapshot's folders if read-only is on. On failure `latest` is not touched.
+4. Copying starts immediately. One rsync command does the backup. On a local disk that command forks into three processes (the client, and the two sides of its internal pipe); that is rsync itself, not three backups. The on-screen time left is rsync's own estimate. Bytes copied, rate, and files transferred come from that same progress line. Source and snapshot sizes are not measured unless you press Measure disk usage.
+5. On success (exit 0, or 24 when files vanished mid-copy) renames the folder to its stamp, points `latest` at it, applies retention, then locks the new snapshot's folders if read-only is on. On failure `latest` is not touched.
 
 Only one rsync runs at a time; other jobs wait in a queue.
 
@@ -125,6 +125,18 @@ weekday`, Sunday = 0), evaluated by the app itself every 15 seconds. The UI
 offers presets (hourly, daily, weekly) and a custom field. If the Mac was asleep
 or the destination drive was unplugged at the scheduled time, the job runs once
 as soon as possible. Empty means manual only.
+
+### Notifications (ntfy.sh)
+
+Optional push alerts via [ntfy.sh](https://ntfy.sh) (same `[notify]` block as the Linux daemon). In `~/.config/macsync/config.toml`:
+
+```toml
+[notify]
+topic = "https://ntfy.sh/your-secret-topic"
+mount_remind_hours = 6
+```
+
+Or set the topic under **Notifications (ntfy)** in the sidebar and press **Test notification**. Local Notification Center alerts still fire; ntfy is added when a topic is set. Alerts cover backup failures and missing destinations (unplugged drives).
 
 ### Launch at login
 
@@ -185,8 +197,6 @@ keep_yearly = "forever"   # or a number of years
 ## Development
 
 ```sh
-cargo test                       # unit tests and headless UI tests
-cargo test -- --ignored          # end-to-end snapshot test, needs Homebrew rsync
-MACSYNC_UI_SHOTS=/tmp/shots cargo test ui_flows   # also write PNG renders of the UI
-MACSYNC_HOME=/tmp/macsync-dev cargo run           # separate config, state and logs
+swift test                                    # unit tests, including an rsync snapshot test when Homebrew rsync is installed
+MACSYNC_HOME=/tmp/macsync-dev swift run       # separate config, state and logs
 ```
