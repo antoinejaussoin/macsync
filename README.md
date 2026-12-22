@@ -95,7 +95,7 @@ macsync
 macsync --interactive
 ```
 
-The TUI needs a terminal. Cheap stats (snapshot count, last run, free space, cached sizes) refresh without walking backup trees. Unique snapshot size is computed only when you press **m** on a project. Those sizes are stored in `state.toml`. Finished snapshots do not change, so cached sizes stay valid until retention deletes an older snapshot. Incomplete `.inprogress-*` folders are never measured.
+The TUI needs a terminal. Cheap stats (snapshot count, last run, free space, cached sizes) refresh without walking backup trees. Unique snapshot size is computed only when you press **m** on a project. Those sizes are stored in `state.toml` as each snapshot finishes, so cancelling Measure keeps the snapshots already done. Finished snapshots do not change, so cached sizes stay valid until retention deletes an older snapshot. Incomplete `.inprogress-*` folders are never measured.
 
 Useful keys:
 

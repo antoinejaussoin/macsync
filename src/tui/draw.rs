@@ -1175,7 +1175,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup = centered(area, 72, 32);
+    let popup = centered(area, 72, 33);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(help_lines())
@@ -1222,6 +1222,10 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled(
             "Measure walks snapshot trees only when you press m.",
+            Style::default().fg(LABEL),
+        )),
+        Line::from(Span::styled(
+            "Each finished snapshot is saved. Cancel keeps those sizes.",
             Style::default().fg(LABEL),
         )),
         Line::from(Span::styled(

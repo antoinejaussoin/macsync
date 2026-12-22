@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -22,12 +22,14 @@ pub struct MeasureResult {
 }
 
 /// Oldest-to-newest unique size walk. Hard-linked inodes count once, on first appearance.
+/// `on_checkpoint` is called after each finished snapshot so a cancel can keep that work.
 pub fn measure_pair(
     dest: &Path,
     source: Option<&Path>,
     previous: Option<&PairStats>,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(MeasureProgress),
+    mut on_checkpoint: impl FnMut(&PairStats),
 ) -> Result<MeasureResult, String> {
     let snapshots = list_snapshots(dest).map_err(|e| format!("list snapshots: {e}"))?;
     let mut oldest_first: Vec<String> = snapshots.iter().map(|(n, _)| n.clone()).collect();
@@ -42,13 +44,15 @@ pub fn measure_pair(
         .cloned()
         .collect();
 
+    // A cached oldest prefix can resume: later missing snapshots only need the
+    // previous stamp, which is either already cached or measured earlier in this run.
+    let cached_prefix = oldest_first
+        .iter()
+        .take_while(|name| stats.snapshots.contains_key(*name))
+        .count();
     let can_increment = !missing.is_empty()
-        && oldest_first.iter().all(|name| {
-            stats.snapshots.contains_key(name) || missing.iter().any(|m| m == name)
-        })
-        && missing.iter().all(|name| {
-            older_all_cached(name, &oldest_first, &stats.snapshots)
-        });
+        && cached_prefix > 0
+        && cached_prefix + missing.len() == oldest_first.len();
 
     if missing.is_empty() {
         // Everything already cached and still valid.
@@ -98,6 +102,7 @@ pub fn measure_pair(
                 })?
             };
             stats.snapshots.insert(name.clone(), unique);
+            checkpoint_stats(&mut stats, &oldest_first, &mut on_checkpoint);
         }
     } else {
         stats.snapshots.clear();
@@ -115,6 +120,7 @@ pub fn measure_pair(
                 });
             })?;
             stats.snapshots.insert(name.clone(), unique);
+            checkpoint_stats(&mut stats, &oldest_first, &mut on_checkpoint);
         }
     }
 
@@ -136,20 +142,20 @@ pub fn measure_pair(
     Ok(MeasureResult { stats })
 }
 
-fn older_all_cached(
-    name: &str,
+fn checkpoint_stats(
+    stats: &mut PairStats,
     oldest_first: &[String],
-    cache: &HashMap<String, SnapshotStat>,
-) -> bool {
-    for stamp in oldest_first {
-        if stamp == name {
-            return true;
-        }
-        if !cache.contains_key(stamp) {
-            return false;
-        }
-    }
-    true
+    on_checkpoint: &mut impl FnMut(&PairStats),
+) {
+    stats.measured_stamps = oldest_first
+        .iter()
+        .filter(|s| stats.snapshots.contains_key(*s))
+        .cloned()
+        .collect();
+    stats.measured_at = Some(now_stamp());
+    stats.error = None;
+    recompute_total(stats, oldest_first);
+    on_checkpoint(stats);
 }
 
 fn previous_stamp<'a>(name: &str, oldest_first: &'a [String]) -> Option<&'a str> {
@@ -362,7 +368,7 @@ mod tests {
         fs::hard_link(a.join("big.bin"), b.join("big.bin")).unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = measure_pair(dest, None, None, &cancel, |_| {}).unwrap();
+        let result = measure_pair(dest, None, None, &cancel, |_| {}, |_| {}).unwrap();
         let first = result.stats.snapshots.get("2024-01-01T000000").unwrap();
         let second = result.stats.snapshots.get("2024-01-02T000000").unwrap();
         assert!(first.unique_bytes >= 4_000_000);
@@ -387,14 +393,14 @@ mod tests {
         fs::hard_link(a.join("big.bin"), b.join("big.bin")).unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let first = measure_pair(dest, None, None, &cancel, |_| {}).unwrap();
+        let first = measure_pair(dest, None, None, &cancel, |_| {}, |_| {}).unwrap();
         let cached_a = first.stats.snapshots["2024-01-01T000000"].unique_bytes;
         let cached_b = first.stats.snapshots["2024-01-02T000000"].unique_bytes;
 
         let c = stamp_dir(dest, "2024-01-03T000000");
         fs::hard_link(a.join("big.bin"), c.join("big.bin")).unwrap();
 
-        let second = measure_pair(dest, None, Some(&first.stats), &cancel, |_| {}).unwrap();
+        let second = measure_pair(dest, None, Some(&first.stats), &cancel, |_| {}, |_| {}).unwrap();
         assert_eq!(
             second.stats.snapshots["2024-01-01T000000"].unique_bytes,
             cached_a
@@ -407,6 +413,51 @@ mod tests {
     }
 
     #[test]
+    fn incremental_measures_several_new_snapshots() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path();
+        let a = stamp_dir(dest, "2024-01-01T000000");
+        write_file(&a.join("big.bin"), 4_000_000);
+        let b = stamp_dir(dest, "2024-01-02T000000");
+        fs::hard_link(a.join("big.bin"), b.join("big.bin")).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let first = measure_pair(dest, None, None, &cancel, |_| {}, |_| {}).unwrap();
+
+        let c = stamp_dir(dest, "2024-01-03T000000");
+        fs::hard_link(a.join("big.bin"), c.join("big.bin")).unwrap();
+        let d = stamp_dir(dest, "2024-01-04T000000");
+        fs::hard_link(a.join("big.bin"), d.join("big.bin")).unwrap();
+
+        let mut walked = Vec::new();
+        let second = measure_pair(
+            dest,
+            None,
+            Some(&first.stats),
+            &cancel,
+            |p| {
+                if !walked.iter().any(|s| s == &p.snapshot) {
+                    walked.push(p.snapshot);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            walked,
+            vec![
+                "2024-01-03T000000".to_string(),
+                "2024-01-04T000000".to_string()
+            ]
+        );
+        assert_eq!(
+            second.stats.snapshots["2024-01-01T000000"].unique_bytes,
+            first.stats.snapshots["2024-01-01T000000"].unique_bytes
+        );
+        assert!(second.stats.snapshots.contains_key("2024-01-04T000000"));
+    }
+
+    #[test]
     fn deleting_oldest_invalidates_newer() {
         let tmp = TempDir::new().unwrap();
         let dest = tmp.path();
@@ -416,7 +467,7 @@ mod tests {
         fs::hard_link(a.join("big.bin"), b.join("big.bin")).unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let measured = measure_pair(dest, None, None, &cancel, |_| {}).unwrap();
+        let measured = measure_pair(dest, None, None, &cancel, |_| {}, |_| {}).unwrap();
         fs::remove_dir_all(&a).unwrap();
 
         let mut stats = measured.stats;
@@ -439,12 +490,79 @@ mod tests {
         write_file(&pending.join("f.bin"), 9_000_000);
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let result = measure_pair(dest, None, None, &cancel, |_| {}).unwrap();
+        let result = measure_pair(dest, None, None, &cancel, |_| {}, |_| {}).unwrap();
         assert_eq!(result.stats.snapshots.len(), 1);
         assert!(result.stats.snapshots.contains_key("2024-01-01T000000"));
         assert!(!result
             .stats
             .snapshots
             .contains_key(".inprogress-2024-01-02T000000"));
+    }
+
+    #[test]
+    fn cancel_keeps_finished_snapshot_checkpoints() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path();
+        let a = stamp_dir(dest, "2024-01-01T000000");
+        write_file(&a.join("a.bin"), 8_000);
+        let b = stamp_dir(dest, "2024-01-02T000000");
+        fs::hard_link(a.join("a.bin"), b.join("a.bin")).unwrap();
+        for i in 0..300 {
+            write_file(&b.join(format!("f{i}.bin")), 32);
+        }
+        let c = stamp_dir(dest, "2024-01-03T000000");
+        fs::hard_link(a.join("a.bin"), c.join("a.bin")).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancel.clone();
+        let mut saved = PairStats::default();
+        let err = measure_pair(
+            dest,
+            None,
+            None,
+            &cancel,
+            |p| {
+                if p.snapshot == "2024-01-02T000000" && p.files_visited >= 256 {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                }
+            },
+            |stats| {
+                saved = stats.clone();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "measure cancelled");
+        assert!(saved.snapshots.contains_key("2024-01-01T000000"));
+        assert!(!saved.snapshots.contains_key("2024-01-02T000000"));
+        assert!(!saved.snapshots.contains_key("2024-01-03T000000"));
+        assert!(saved.unique_total_partial);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut walked = Vec::new();
+        let resumed = measure_pair(
+            dest,
+            None,
+            Some(&saved),
+            &cancel,
+            |p| {
+                if !walked.iter().any(|s| s == &p.snapshot) {
+                    walked.push(p.snapshot);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            !walked.iter().any(|s| s == "2024-01-01T000000"),
+            "finished snapshot should not be measured again: {walked:?}"
+        );
+        assert!(resumed.stats.snapshots.contains_key("2024-01-01T000000"));
+        assert!(resumed.stats.snapshots.contains_key("2024-01-02T000000"));
+        assert!(resumed.stats.snapshots.contains_key("2024-01-03T000000"));
+        assert!(!resumed.stats.unique_total_partial);
+        assert_eq!(
+            resumed.stats.snapshots["2024-01-01T000000"].unique_bytes,
+            saved.snapshots["2024-01-01T000000"].unique_bytes
+        );
     }
 }

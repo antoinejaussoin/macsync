@@ -441,6 +441,7 @@ fn run_measure(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<AtomicBoo
         Some(std::path::PathBuf::from(&pair.source))
     };
     let evt = evt_tx.clone();
+    let pair_id_persist = pair.id.clone();
     match measure_pair(
         dest,
         source.as_deref(),
@@ -449,11 +450,10 @@ fn run_measure(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<AtomicBoo
         move |p: MeasureProgress| {
             let _ = evt.send(WorkEvent::MeasureProgress(p));
         },
+        |stats| persist_pair_stats(&pair_id_persist, stats),
     ) {
         Ok(result) => {
-            let mut st = AppState::load(&state_path());
-            st.pair_mut(&pair.id).stats = Some(result.stats);
-            let _ = st.save(&state_path());
+            persist_pair_stats(&pair.id, &result.stats);
             let _ = evt_tx.send(WorkEvent::JobFinished {
                 pair_id: pair.id.clone(),
                 ok: true,
@@ -554,6 +554,13 @@ fn run_delete(
         }
     }
     drop(lock);
+}
+
+fn persist_pair_stats(pair_id: &str, stats: &crate::state::PairStats) {
+    let path = state_path();
+    let mut st = AppState::load(&path);
+    st.pair_mut(pair_id).stats = Some(stats.clone());
+    let _ = st.save(&path);
 }
 
 fn dest_has_inprogress(dest: &std::path::Path) -> bool {
