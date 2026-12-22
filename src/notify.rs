@@ -19,7 +19,15 @@ pub fn topic_url(topic: &str) -> Option<String> {
     Some(format!("{NTFY_BASE}{}", topic.trim_start_matches('/')))
 }
 
-/// POST to ntfy via `curl` (always present on Ubuntu; avoids rustls cross-compile).
+fn header_value(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+pub fn cancelled_message(message: &str) -> bool {
+    matches!(message, "backup cancelled" | "integrity check cancelled")
+}
+
+/// POST to ntfy via `curl` (always present on Ubuntu and macOS; avoids rustls cross-compile).
 pub fn publish(cfg: &NotifyConfig, title: &str, body: &str, tags: &str) -> Result<(), String> {
     let url = topic_url(&cfg.topic).ok_or_else(|| "notify.topic is empty".to_string())?;
     let mut cmd = Command::new("curl");
@@ -28,9 +36,9 @@ pub fn publish(cfg: &NotifyConfig, title: &str, body: &str, tags: &str) -> Resul
         "-X",
         "POST",
         "-H",
-        &format!("Title: {title}"),
+        &format!("Title: {}", header_value(title)),
         "-H",
-        &format!("Tags: {tags}"),
+        &format!("Tags: {}", header_value(tags)),
         "--max-time",
         "15",
         "-d",
@@ -60,6 +68,52 @@ pub fn test_message() -> (String, String) {
     (
         "macsync test".into(),
         format!("Notifications are working (from {host})."),
+    )
+}
+
+fn alert(cfg: &NotifyConfig, title: &str, body: &str, tags: &str) -> Result<(), String> {
+    if !cfg.enabled() {
+        return Ok(());
+    }
+    publish(cfg, title, body, tags)
+}
+
+/// Backup failed. Cancelled jobs are ignored. Empty topic is a no-op.
+pub fn backup_failed(cfg: &NotifyConfig, pair_name: &str, error: &str) -> Result<(), String> {
+    if cancelled_message(error) {
+        return Ok(());
+    }
+    alert(
+        cfg,
+        &format!("Backup failed: {pair_name}"),
+        error,
+        "x,warning",
+    )
+}
+
+/// Integrity check failed. Warnings and cancelled jobs are ignored.
+pub fn integrity_failed(cfg: &NotifyConfig, pair_name: &str, message: &str) -> Result<(), String> {
+    if cancelled_message(message) {
+        return Ok(());
+    }
+    alert(
+        cfg,
+        &format!("Integrity check: {pair_name}"),
+        message,
+        "warning",
+    )
+}
+
+pub fn destination_unavailable(
+    cfg: &NotifyConfig,
+    pair_name: &str,
+    message: &str,
+) -> Result<(), String> {
+    alert(
+        cfg,
+        &format!("Destination unavailable: {pair_name}"),
+        message,
+        "warning,cd",
     )
 }
 
@@ -121,5 +175,22 @@ mod tests {
         assert_eq!(topic_url("my-topic").unwrap(), "https://ntfy.sh/my-topic");
         assert!(topic_url("").is_none());
         assert!(topic_url("   ").is_none());
+    }
+
+    #[test]
+    fn cancelled_jobs_are_not_alerted() {
+        assert!(cancelled_message("backup cancelled"));
+        assert!(cancelled_message("integrity check cancelled"));
+        assert!(!cancelled_message(
+            "destination does not exist: /mnt/backup"
+        ));
+    }
+
+    #[test]
+    fn empty_topic_skips_failure_alerts() {
+        let cfg = NotifyConfig::default();
+        backup_failed(&cfg, "Photos", "rsync exited 12").unwrap();
+        integrity_failed(&cfg, "Photos", "possible corruption").unwrap();
+        destination_unavailable(&cfg, "Photos", "unmounted").unwrap();
     }
 }

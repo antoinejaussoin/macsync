@@ -289,12 +289,20 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             keys.push(("esc", "back"));
             keys
         }
-        Screen::Config | Screen::Global => vec![
+        Screen::Config => vec![
             ("type", "edit"),
             ("↑↓", "next"),
             ("ctrl-s", "save"),
             ("F2", "save"),
             ("ctrl-x", "remove"),
+            ("esc", "back"),
+        ],
+        Screen::Global => vec![
+            ("type", "edit"),
+            ("↑↓", "next"),
+            ("ctrl-s", "save"),
+            ("F2", "save"),
+            ("ctrl-t", "test ntfy"),
             ("esc", "back"),
         ],
         Screen::Daemon => {
@@ -1210,6 +1218,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_item("type", "edit the selected field"),
         help_item("↑↓ enter", "move to the next field"),
         help_item("ctrl-s / F2", "save"),
+        help_item("ctrl-t", "send a test ntfy notification (settings)"),
         Line::from(""),
         Line::from(Span::styled(
             "Measure walks snapshot trees only when you press m.",

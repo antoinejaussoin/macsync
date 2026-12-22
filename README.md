@@ -176,15 +176,21 @@ systemctl --user stop macsync
 
 ## Notifications (ntfy.sh)
 
+Set a topic in `config.toml`, or in the TUI with `g` (settings). Empty topic turns alerts off.
+
 ```toml
 [notify]
 topic = "https://ntfy.sh/your-secret-topic"
 mount_remind_hours = 6
 ```
 
+macsync posts to that topic when a backup fails, an integrity check fails, or a destination is missing or unmounted. Mount alerts repeat at most once every `mount_remind_hours` while the destination stays unavailable. Cancelled jobs do not notify.
+
 ```bash
 macsync --test-notify
 ```
+
+In the TUI settings screen, `ctrl-t` sends the same test notification.
 
 ## Notes
 
