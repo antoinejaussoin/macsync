@@ -159,6 +159,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("g", "settings"),
             ("?", "help"),
             ("q", "quit"),
+            ("esc", "quit"),
         ],
         Screen::Project => &[
             ("↑↓", "scroll"),

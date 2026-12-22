@@ -99,14 +99,15 @@ pub fn size_folder(
         if seen.insert(key) {
             full = full.saturating_add(bytes);
         }
-        let linked = is_linked(child_rel, meta, prev_root);
-        if !linked {
+        // Directories are never hard-linked across snapshots, so inode equality
+        // would mark every folder as changed. A folder is unchanged when the
+        // same path existed in the previous snapshot.
+        if !is_unchanged(child_rel, meta, prev_root) {
             any_new = true;
-            if !meta.is_dir() {
-                new = new.saturating_add(bytes);
-            } else if prev_root
-                .map(|p| !p.join(child_rel).exists())
-                .unwrap_or(true)
+            if !meta.is_dir()
+                || prev_root
+                    .map(|p| !path_exists(p, child_rel))
+                    .unwrap_or(true)
             {
                 new = new.saturating_add(bytes);
             }
@@ -115,7 +116,7 @@ pub fn size_folder(
     })?;
     on_files(files);
     let kind = if prev_root
-        .map(|p| !p.join(rel).exists())
+        .map(|p| !path_exists(p, rel))
         .unwrap_or(true)
     {
         EntryKind::New
@@ -128,16 +129,25 @@ pub fn size_folder(
 }
 
 fn classify(rel: &Path, meta: &fs::Metadata, prev_root: Option<&Path>) -> EntryKind {
-    if meta.is_dir() {
-        match prev_root {
-            Some(prev) if prev.join(rel).is_dir() => EntryKind::Linked,
-            _ => EntryKind::New,
-        }
-    } else if is_linked(rel, meta, prev_root) {
+    if is_unchanged(rel, meta, prev_root) {
         EntryKind::Linked
     } else {
         EntryKind::New
     }
+}
+
+fn is_unchanged(rel: &Path, meta: &fs::Metadata, prev_root: Option<&Path>) -> bool {
+    if meta.is_dir() {
+        return prev_root
+            .and_then(|prev| fs::symlink_metadata(prev.join(rel)).ok())
+            .map(|prev_meta| prev_meta.is_dir())
+            .unwrap_or(false);
+    }
+    is_linked(rel, meta, prev_root)
+}
+
+fn path_exists(root: &Path, rel: &Path) -> bool {
+    fs::symlink_metadata(root.join(rel)).is_ok()
 }
 
 fn is_linked(rel: &Path, meta: &fs::Metadata, prev_root: Option<&Path>) -> bool {
@@ -253,5 +263,27 @@ mod tests {
         assert!(new >= 8000);
         assert!(new < full);
         assert_eq!(kind, EntryKind::Mixed);
+    }
+
+    #[test]
+    fn unchanged_and_empty_folders_are_not_marked_changed() {
+        let tmp = TempDir::new().unwrap();
+        let prev = tmp.path().join("prev");
+        let snap = tmp.path().join("snap");
+        write_file(&prev.join("docs/keep.bin"), 4000);
+        fs::create_dir_all(prev.join("empty")).unwrap();
+        fs::create_dir_all(snap.join("docs")).unwrap();
+        fs::create_dir_all(snap.join("empty")).unwrap();
+        fs::hard_link(prev.join("docs/keep.bin"), snap.join("docs/keep.bin")).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_, new_docs, docs_kind) =
+            size_folder(&snap, Some(&prev), Path::new("docs"), &cancel, |_| {}).unwrap();
+        let (_, new_empty, empty_kind) =
+            size_folder(&snap, Some(&prev), Path::new("empty"), &cancel, |_| {}).unwrap();
+        assert_eq!(docs_kind, EntryKind::Linked);
+        assert_eq!(new_docs, 0);
+        assert_eq!(empty_kind, EntryKind::Linked);
+        assert_eq!(new_empty, 0);
     }
 }

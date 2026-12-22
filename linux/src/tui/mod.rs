@@ -201,7 +201,7 @@ fn handle_key(
     }
 
     match code {
-        KeyCode::Char('q') if app.screen == Screen::Home => return Ok(true),
+        KeyCode::Char('q') | KeyCode::Esc if app.screen == Screen::Home => return Ok(true),
         KeyCode::Char('?') => app.help = true,
         KeyCode::Char('r') => app.refresh_cheap(),
         KeyCode::Char('x') => {
