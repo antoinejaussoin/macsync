@@ -1,7 +1,18 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+static ECHO_STDIO: AtomicBool = AtomicBool::new(true);
+
+pub fn set_echo_stdio(enabled: bool) {
+    ECHO_STDIO.store(enabled, Ordering::SeqCst);
+}
+
+fn echo_stdio() -> bool {
+    ECHO_STDIO.load(Ordering::SeqCst)
+}
 
 use chrono::Local;
 
@@ -50,9 +61,10 @@ impl PairLogger {
             let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
         }
-        // Also mirror to stdout for journald.
-        print!("{line}");
-        let _ = std::io::stdout().flush();
+        if echo_stdio() {
+            print!("{line}");
+            let _ = std::io::stdout().flush();
+        }
     }
 }
 

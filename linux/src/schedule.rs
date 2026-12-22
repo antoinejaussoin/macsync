@@ -199,6 +199,18 @@ pub fn now_local() -> NaiveDateTime {
     Local::now().naive_local()
 }
 
+/// Next matching minute strictly after `from`. Walks at most one year.
+pub fn next_after(cron: &CronExpr, from: NaiveDateTime) -> Option<NaiveDateTime> {
+    let mut t = truncate_minute(from) + chrono::Duration::minutes(1);
+    for _ in 0..(366 * 24 * 60) {
+        if cron.matches(t) {
+            return Some(t);
+        }
+        t += chrono::Duration::minutes(1);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,570 @@
+mod app;
+mod draw;
+mod worker;
+
+use std::io::{self, IsTerminal, Write};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use ratatui::DefaultTerminal;
+
+use crate::config::{FolderPair, RetentionPolicy};
+use crate::lock::signal_daemon_reload;
+use crate::logutil::{ensure_data_dirs, set_echo_stdio};
+use crate::paths::config_path;
+use crate::rsync::TransferProgress;
+use crate::stats::MeasureProgress;
+
+use app::{
+    apply_global_field, apply_pair_field, global_field_value, new_pair_id, pair_field_value, App,
+    Screen, GLOBAL_FIELDS, PAIR_FIELDS,
+};
+use worker::{spawn_worker, WorkRequest};
+
+#[derive(Debug, Clone)]
+pub enum WorkEvent {
+    BackupProgress(TransferProgress),
+    MeasureProgress(MeasureProgress),
+    LogLine(String),
+    Status(String),
+    JobStarted { pair_id: String, kind: String },
+    JobFinished {
+        pair_id: String,
+        ok: bool,
+        message: String,
+    },
+    QueueUpdated {
+        running: Option<worker::QueueItem>,
+        waiting: Vec<worker::QueueItem>,
+        finished: Vec<worker::QueueItem>,
+    },
+    QueueDone { message: String },
+}
+
+pub fn run() -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("TUI requires a terminal; use macsync --daemon for the scheduler".into());
+    }
+    ensure_data_dirs().map_err(|e| e.to_string())?;
+    set_echo_stdio(false);
+
+    let mut app = App::load()?;
+    let (req_tx, req_rx) = mpsc::channel();
+    let (evt_tx, evt_rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _worker = spawn_worker(req_rx, evt_tx, cancel.clone());
+
+    let mut terminal = ratatui::init();
+    execute!(io::stdout(), EnableMouseCapture).map_err(|e| e.to_string())?;
+    let result = event_loop(&mut terminal, &mut app, &req_tx, &evt_rx, &cancel);
+    execute!(io::stdout(), DisableMouseCapture).ok();
+    ratatui::restore();
+    set_echo_stdio(true);
+    result
+}
+
+fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    req_tx: &mpsc::Sender<WorkRequest>,
+    evt_rx: &mpsc::Receiver<WorkEvent>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    loop {
+        while let Ok(ev) = evt_rx.try_recv() {
+            app.apply_event(ev);
+        }
+        if app.last_refresh.elapsed() >= Duration::from_secs(1) {
+            app.refresh_cheap();
+        }
+        terminal
+            .draw(|f| draw::draw(f, app))
+            .map_err(|e| e.to_string())?;
+
+        if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
+            match event::read().map_err(|e| e.to_string())? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if handle_key(app, key, req_tx, cancel)? {
+                        break;
+                    }
+                }
+                Event::Paste(text) => {
+                    if app.editing {
+                        app.edit_buffer.push_str(&text);
+                    }
+                }
+                Event::Mouse(mouse) => handle_mouse(app, mouse),
+                Event::Resize(_, _) => {}
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_key(
+    app: &mut App,
+    key: KeyEvent,
+    req_tx: &mpsc::Sender<WorkRequest>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<bool, String> {
+    let code = key.code;
+    if app.restore_cmd.is_some() {
+        if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            app.restore_cmd = None;
+        }
+        return Ok(false);
+    }
+    if app.help {
+        app.help = false;
+        return Ok(false);
+    }
+    if matches!(app.screen, Screen::Config | Screen::Global) {
+        return handle_config_key(app, key);
+    }
+    if app.editing {
+        return handle_edit_key(app, code);
+    }
+
+    match code {
+        KeyCode::Char('q') if app.screen == Screen::Home => return Ok(true),
+        KeyCode::Char('?') => app.help = true,
+        KeyCode::Char('r') => app.refresh_cheap(),
+        KeyCode::Char('x') => {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = req_tx.send(WorkRequest::Cancel);
+            app.flash("Cancel requested");
+        }
+        _ => match app.screen {
+            Screen::Home => handle_home(app, code, req_tx),
+            Screen::Project => handle_project(app, code, req_tx),
+            Screen::Daemon => handle_daemon(app, code),
+            Screen::Help => {
+                if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
+                    app.screen = app.prev_screen;
+                }
+            }
+            Screen::Config | Screen::Global => {}
+        },
+    }
+    Ok(false)
+}
+
+fn handle_home(app: &mut App, code: KeyCode, req_tx: &mpsc::Sender<WorkRequest>) {
+    match code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.selected + 1 < app.rows.len() {
+                app.selected += 1;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.selected = app.selected.saturating_sub(1);
+        }
+        KeyCode::Enter => {
+            if app.rows.is_empty() {
+                app.flash("No projects yet. Press a to add the first one.");
+            } else {
+                app.screen = Screen::Project;
+                app.snap_selected = 0;
+                app.snap_table = ratatui::widgets::TableState::default();
+                app.refresh_project_detail();
+            }
+        }
+        KeyCode::Char('b') => start_backup(app, req_tx, false),
+        KeyCode::Char('B') => start_backup(app, req_tx, true),
+        KeyCode::Char('d') => app.screen = Screen::Daemon,
+        KeyCode::Char('g') => open_global(app),
+        KeyCode::Char('a') => add_pair(app),
+        KeyCode::Char('c') => {
+            if app.selected_pair().is_some() {
+                open_config(app);
+            } else {
+                app.flash("No project to edit. Press a to add one.");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_project(app: &mut App, code: KeyCode, req_tx: &mpsc::Sender<WorkRequest>) {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => app.screen = Screen::Home,
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.snap_selected + 1 < app.snaps.len() {
+                app.snap_selected += 1;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.snap_selected = app.snap_selected.saturating_sub(1);
+        }
+        KeyCode::Char('b') => start_backup(app, req_tx, false),
+        KeyCode::Char('i') => {
+            if app.job_running {
+                app.flash("A job is already running");
+                return;
+            }
+            if let Some(pair_id) = app.selected_pair().map(|p| p.id.clone()) {
+                app.job_running = true;
+                let _ = req_tx.send(WorkRequest::Integrity { pair_id });
+            }
+        }
+        KeyCode::Char('m') => {
+            if app.job_running {
+                app.flash("A job is already running");
+                return;
+            }
+            if let Some(row) = app.rows.get(app.selected) {
+                if row.inprogress {
+                    app.flash("Cannot measure while an incomplete snapshot is present");
+                    return;
+                }
+                app.job_running = true;
+                let _ = req_tx.send(WorkRequest::Measure {
+                    pair_id: row.id.clone(),
+                });
+            }
+        }
+        KeyCode::Char('c') => open_config(app),
+        KeyCode::Char('e') => {
+            if let Some(cmd) = app.restore_command() {
+                let _ = copy_clipboard(&cmd);
+                app.restore_cmd = Some(cmd);
+            } else {
+                app.flash("Select a snapshot first");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn open_config(app: &mut App) {
+    app.screen = Screen::Config;
+    app.edit_field = 0;
+    begin_edit(app);
+}
+
+fn open_global(app: &mut App) {
+    app.screen = Screen::Global;
+    app.edit_field = 0;
+    begin_edit(app);
+}
+
+fn current_fields(app: &App) -> &'static [&'static str] {
+    if app.screen == Screen::Global {
+        GLOBAL_FIELDS
+    } else {
+        PAIR_FIELDS
+    }
+}
+
+fn current_field_value(app: &App) -> String {
+    let fields = current_fields(app);
+    let field = fields.get(app.edit_field).copied().unwrap_or("");
+    if app.screen == Screen::Global {
+        global_field_value(&app.cfg, field)
+    } else if let Some(pair) = app.selected_pair() {
+        pair_field_value(pair, field)
+    } else {
+        String::new()
+    }
+}
+
+fn begin_edit(app: &mut App) {
+    app.editing = true;
+    app.edit_buffer = current_field_value(app);
+}
+
+fn commit_edit(app: &mut App) -> Result<(), String> {
+    if !app.editing {
+        return Ok(());
+    }
+    let fields = current_fields(app);
+    let Some(field) = fields.get(app.edit_field).copied() else {
+        return Ok(());
+    };
+    let value = app.edit_buffer.clone();
+    if app.screen == Screen::Global {
+        apply_global_field(&mut app.cfg, field, &value)?;
+    } else if let Some(id) = app.selected_pair().map(|p| p.id.clone()) {
+        if let Some(pair) = app.cfg.pair_by_id_mut(&id) {
+            apply_pair_field(pair, field, &value)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_edit_field(app: &mut App, delta: isize) {
+    if let Err(e) = commit_edit(app) {
+        app.flash(e);
+        return;
+    }
+    let len = current_fields(app).len();
+    if len == 0 {
+        return;
+    }
+    let next = app.edit_field as isize + delta;
+    if next >= 0 && (next as usize) < len {
+        app.edit_field = next as usize;
+    }
+    begin_edit(app);
+}
+
+fn handle_config_key(app: &mut App, key: KeyEvent) -> Result<bool, String> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => {
+            if let Err(e) = commit_edit(app) {
+                app.flash(e);
+                return Ok(false);
+            }
+            app.editing = false;
+            app.edit_buffer.clear();
+            app.screen = if app.screen == Screen::Global {
+                Screen::Home
+            } else {
+                Screen::Project
+            };
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') if ctrl => save_from_form(app),
+        KeyCode::F(2) => save_from_form(app),
+        KeyCode::Char('x') if ctrl && app.screen == Screen::Config => {
+            let _ = commit_edit(app);
+            remove_selected_pair(app);
+        }
+        KeyCode::Down | KeyCode::Tab => move_edit_field(app, 1),
+        KeyCode::Up | KeyCode::BackTab => move_edit_field(app, -1),
+        KeyCode::Enter => move_edit_field(app, 1),
+        KeyCode::Char(' ') => {
+            let field = current_fields(app)
+                .get(app.edit_field)
+                .copied()
+                .unwrap_or("");
+            if field == "enabled" || field == "read_only" {
+                let next = if app.edit_buffer.trim() == "true" {
+                    "false"
+                } else {
+                    "true"
+                };
+                app.edit_buffer = next.into();
+                let _ = commit_edit(app);
+                begin_edit(app);
+            } else {
+                app.edit_buffer.push(' ');
+            }
+        }
+        KeyCode::Backspace => {
+            app.edit_buffer.pop();
+        }
+        KeyCode::Char(c) if !ctrl => app.edit_buffer.push(c),
+        _ => {}
+    }
+    Ok(false)
+}
+
+fn handle_daemon(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => app.screen = Screen::Home,
+        KeyCode::Char('R') => match signal_daemon_reload() {
+            Ok(()) => {
+                app.config_dirty_reload = false;
+                app.flash("Sent reload to daemon");
+            }
+            Err(e) => app.flash(e),
+        },
+        _ => {}
+    }
+}
+
+fn handle_edit_key(app: &mut App, code: KeyCode) -> Result<bool, String> {
+    match code {
+        KeyCode::Esc => {
+            app.editing = false;
+            app.edit_buffer.clear();
+        }
+        KeyCode::Enter => {
+            if let Err(e) = commit_edit(app) {
+                app.flash(e);
+            } else {
+                app.editing = false;
+                app.edit_buffer.clear();
+            }
+        }
+        KeyCode::Backspace => {
+            app.edit_buffer.pop();
+        }
+        KeyCode::Char(c) => app.edit_buffer.push(c),
+        _ => {}
+    }
+    Ok(false)
+}
+
+fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    match mouse.kind {
+        MouseEventKind::ScrollDown => match app.screen {
+            Screen::Home => {
+                if app.selected + 1 < app.rows.len() {
+                    app.selected += 1;
+                }
+            }
+            Screen::Project => {
+                if app.snap_selected + 1 < app.snaps.len() {
+                    app.snap_selected += 1;
+                }
+            }
+            _ => {}
+        },
+        MouseEventKind::ScrollUp => match app.screen {
+            Screen::Home => app.selected = app.selected.saturating_sub(1),
+            Screen::Project => app.snap_selected = app.snap_selected.saturating_sub(1),
+            _ => {}
+        },
+        MouseEventKind::Down(MouseButton::Left) => {
+            // Header is row 0, table header row 2 inside the bordered body.
+            let row = mouse.row;
+            if app.screen == Screen::Home && row >= 3 {
+                let idx = (row - 3) as usize;
+                if idx < app.rows.len() {
+                    if app.selected == idx {
+                        app.screen = Screen::Project;
+                        app.snap_selected = 0;
+                        app.snap_table = ratatui::widgets::TableState::default();
+                        app.refresh_project_detail();
+                    } else {
+                        app.selected = idx;
+                    }
+                }
+            } else if app.screen == Screen::Project && row >= app.snap_click_row {
+                let idx = app.snap_table.offset() + (row - app.snap_click_row) as usize;
+                if idx < app.snaps.len() {
+                    app.snap_selected = idx;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn start_backup(app: &mut App, req_tx: &mpsc::Sender<WorkRequest>, all: bool) {
+    if app.job_running {
+        app.flash("A job is already running");
+        return;
+    }
+    let ids: Vec<String> = if all {
+        app.cfg
+            .pair
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect()
+    } else if let Some(pair) = app.selected_pair() {
+        vec![pair.id.clone()]
+    } else {
+        Vec::new()
+    };
+    if ids.is_empty() {
+        app.flash("No pair to back up");
+        return;
+    }
+    app.job_running = true;
+    app.queue_finished.clear();
+    let _ = req_tx.send(WorkRequest::Backup { pair_ids: ids });
+}
+
+fn save_from_form(app: &mut App) {
+    if let Err(e) = commit_edit(app) {
+        app.flash(e);
+        return;
+    }
+    save_config(app);
+    if matches!(app.screen, Screen::Config | Screen::Global) {
+        begin_edit(app);
+    }
+}
+
+fn save_config(app: &mut App) {
+    match app.cfg.save(&config_path()) {
+        Ok(()) => {
+            app.config_dirty_reload = app.daemon_alive;
+            app.flash("Config saved");
+            if app.cfg.pair.is_empty() {
+                app.editing = false;
+                app.screen = Screen::Home;
+            }
+            app.refresh_cheap();
+        }
+        Err(e) => app.flash(e.0),
+    }
+}
+
+fn add_pair(app: &mut App) {
+    let id = new_pair_id();
+    app.cfg.pair.push(FolderPair {
+        id: id.clone(),
+        name: "New project".into(),
+        source: String::new(),
+        destination: String::new(),
+        enabled: true,
+        backup_schedule: String::new(),
+        integrity_schedule: String::new(),
+        excludes: Vec::new(),
+        read_only: true,
+        retention: RetentionPolicy::default(),
+    });
+    app.selected = app.cfg.pair.len().saturating_sub(1);
+    app.screen = Screen::Config;
+    app.edit_field = 0;
+    begin_edit(app);
+    app.flash("Type to edit. ↑↓ or Enter moves to the next field. Ctrl-S or F2 saves.");
+}
+
+fn remove_selected_pair(app: &mut App) {
+    if let Some(id) = app.selected_pair().map(|p| p.id.clone()) {
+        app.cfg.pair.retain(|p| p.id != id);
+        app.selected = app.selected.saturating_sub(1);
+        app.editing = false;
+        app.flash("Project removed — Ctrl-S on the config screen saves. Snapshots stay on disk.");
+        app.screen = Screen::Home;
+    }
+}
+
+fn copy_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        child.wait().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for cmd in ["wl-copy", "xclip"] {
+            let mut command = Command::new(cmd);
+            if cmd == "xclip" {
+                command.args(["-selection", "clipboard"]);
+            }
+            if let Ok(mut child) = command.stdin(Stdio::piped()).spawn() {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+                return Ok(());
+            }
+        }
+        Err("no clipboard helper found".into())
+    }
+}

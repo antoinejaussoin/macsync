@@ -20,6 +20,35 @@ impl std::fmt::Display for RsyncError {
 
 impl std::error::Error for RsyncError {}
 
+/// Default local rsync. On macOS prefer Homebrew GNU rsync over Apple openrsync.
+pub fn preferred_rsync_path() -> String {
+    resolve_rsync_path("/usr/bin/rsync")
+}
+
+/// If `configured` is missing or openrsync, try common GNU rsync locations.
+pub fn resolve_rsync_path(configured: &str) -> String {
+    if check_rsync(configured).is_ok() {
+        return configured.to_string();
+    }
+    for candidate in gnu_rsync_candidates() {
+        if candidate != configured && check_rsync(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    configured.to_string()
+}
+
+fn gnu_rsync_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        out.push("/opt/homebrew/bin/rsync".into());
+        out.push("/usr/local/bin/rsync".into());
+    }
+    out.push("/usr/bin/rsync".into());
+    out
+}
+
 /// Require GNU rsync 3.1 or newer at `path`. Checked once at startup.
 pub fn check_rsync(path: &str) -> Result<RsyncInfo, RsyncError> {
     let p = Path::new(path);
@@ -137,10 +166,8 @@ pub fn backup_arguments(p: &BackupArgParams<'_>) -> Vec<String> {
         "--delete".into(),
         "--delete-excluded".into(),
         "--info=stats2,progress2".into(),
-        "-e".into(),
-        build_ssh_command(p.ssh),
     ];
-    append_remote_rsync_path(&mut args, p.remote_rsync_path);
+    append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
     if p.read_only {
         args.push("--chmod=Fa-w".into());
     }
@@ -170,10 +197,8 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
         "--checksum".into(),
         "--delete".into(),
         "--out-format=%i|%n".into(),
-        "-e".into(),
-        build_ssh_command(p.ssh),
     ];
-    append_remote_rsync_path(&mut args, p.remote_rsync_path);
+    append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
     if p.read_only {
         args.push("--chmod=Fa-w".into());
     }
@@ -181,6 +206,19 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
     args.push(with_trailing_slash(p.source));
     args.push(with_trailing_slash(p.snapshot));
     args
+}
+
+fn append_remote_transport(
+    args: &mut Vec<String>,
+    source: &str,
+    ssh: &SshConfig,
+    remote_rsync_path: &str,
+) {
+    if crate::paths::parse_remote_source(source).is_some() {
+        args.push("-e".into());
+        args.push(build_ssh_command(ssh));
+        append_remote_rsync_path(args, remote_rsync_path);
+    }
 }
 
 fn append_remote_rsync_path(args: &mut Vec<String>, remote: &str) {
@@ -443,6 +481,23 @@ mod tests {
         assert_eq!(cmd, "ssh -o BatchMode=yes");
         assert!(!cmd.contains("-i"));
         assert!(!cmd.contains("-p"));
+    }
+
+    #[test]
+    fn local_source_omits_ssh() {
+        let ssh = SshConfig::default();
+        let args = backup_arguments(&BackupArgParams {
+            source: "/Users/me/Documents",
+            target: "/tmp/dest/.inprogress-2024-01-01T000000",
+            excludes: &[],
+            read_only: false,
+            link_dest: None,
+            ssh: &ssh,
+            remote_rsync_path: "/opt/homebrew/bin/rsync",
+        });
+        assert!(!args.iter().any(|a| a == "-e"));
+        assert!(!args.iter().any(|a| a.starts_with("--rsync-path=")));
+        assert!(args.iter().any(|a| a == "/Users/me/Documents/"));
     }
 
     #[test]

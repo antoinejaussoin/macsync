@@ -23,7 +23,7 @@ extra_args = []
 [[pair]]
 id = "photos"
 name = "Photos"
-# Remote source: user@host:absolute/path — use the same host name as `ssh mini`
+# Local absolute path, or remote user@host:absolute/path (same host name as `ssh mini`)
 source = "antoine@mini:/Volumes/Backup/photos"
 # Local directory that holds dated snapshots (must already exist).
 destination = "/mnt/backup/photos"

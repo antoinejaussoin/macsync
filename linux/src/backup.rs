@@ -1,6 +1,6 @@
 use chrono::Local;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, FolderPair};
+use crate::config::{source_is_remote, Config, FolderPair};
 use crate::logutil::{append_line, PairLogger};
+use crate::progress::ProgressSink;
 use crate::retention::{
     apply_retention, ensure_relative_latest, format_stamp, latest_snapshot_path,
     make_snapshot_read_only, parse_stamp,
@@ -37,12 +38,35 @@ impl std::fmt::Display for BackupError {
 
 impl std::error::Error for BackupError {}
 
+#[derive(Debug, Clone)]
+pub struct BackupSuccess {
+    pub stamp: String,
+    pub summary: String,
+    pub elapsed: Duration,
+}
+
 pub fn run_backup(
     cfg: &Config,
     pair: &FolderPair,
     log: &PairLogger,
     cancel: &Arc<AtomicBool>,
-) -> Result<String, BackupError> {
+    sink: Arc<dyn ProgressSink>,
+) -> Result<BackupSuccess, BackupError> {
+    if !source_is_remote(&pair.source) {
+        let src = PathBuf::from(&pair.source);
+        if !src.is_absolute() {
+            return Err(BackupError(format!(
+                "local source must be an absolute path: {}",
+                pair.source
+            )));
+        }
+        if !src.is_dir() {
+            return Err(BackupError(format!(
+                "local source is not a directory: {}",
+                pair.source
+            )));
+        }
+    }
     let dest = PathBuf::from(&pair.destination);
     if !dest.is_absolute() {
         return Err(BackupError(format!(
@@ -112,7 +136,8 @@ pub fn run_backup(
     ));
 
     let started = Instant::now();
-    let (status, stats_summary) = run_rsync_streaming(&cfg.rsync_path, &args, log, cancel)?;
+    let (status, stats_summary) =
+        run_rsync_streaming(&cfg.rsync_path, &args, log, cancel, sink)?;
     let elapsed = started.elapsed();
     if cancel.load(Ordering::SeqCst) {
         // Keep .inprogress so the next run can resume into it.
@@ -175,7 +200,11 @@ pub fn run_backup(
         "Backup finished: {stamp} in {} — {stats_summary}",
         format_duration(elapsed)
     ));
-    Ok(stamp)
+    Ok(BackupSuccess {
+        stamp,
+        summary: stats_summary,
+        elapsed,
+    })
 }
 
 /// Reuse the newest `.inprogress-*` if any (resume), else create a fresh one.
@@ -265,6 +294,7 @@ fn run_rsync_streaming(
     args: &[String],
     log: &PairLogger,
     cancel: &Arc<AtomicBool>,
+    sink: Arc<dyn ProgressSink>,
 ) -> Result<(i32, String), BackupError> {
     let mut child = Command::new(rsync_path)
         .args(args)
@@ -280,53 +310,57 @@ fn run_rsync_streaming(
     let last_progress_log = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
     let last_progress: Arc<Mutex<Option<TransferProgress>>> = Arc::new(Mutex::new(None));
 
-    let make_reader = |
-        mut stream: Box<dyn Read + Send>,
-        log_path: PathBuf,
-        stats_lines: Arc<Mutex<Vec<String>>>,
-        last_progress_log: Arc<Mutex<Instant>>,
-        last_progress: Arc<Mutex<Option<TransferProgress>>>,
-    | {
-        thread::spawn(move || {
-            let mut buf = [0u8; 16 * 1024];
-            let mut pending: Vec<u8> = Vec::new();
-            loop {
-                let n = match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                for &byte in &buf[..n] {
-                    if byte == b'\n' || byte == b'\r' {
-                        if pending.is_empty() {
-                            continue;
+    let make_reader = {
+        let sink = sink.clone();
+        move |mut stream: Box<dyn Read + Send>,
+              log_path: PathBuf,
+              stats_lines: Arc<Mutex<Vec<String>>>,
+              last_progress_log: Arc<Mutex<Instant>>,
+              last_progress: Arc<Mutex<Option<TransferProgress>>>| {
+            let sink = sink.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                let mut pending: Vec<u8> = Vec::new();
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    for &byte in &buf[..n] {
+                        if byte == b'\n' || byte == b'\r' {
+                            if pending.is_empty() {
+                                continue;
+                            }
+                            let line = String::from_utf8_lossy(&pending).into_owned();
+                            pending.clear();
+                            handle_rsync_line(
+                                &line,
+                                &log_path,
+                                &stats_lines,
+                                &last_progress_log,
+                                &last_progress,
+                                &sink,
+                            );
+                        } else {
+                            pending.push(byte);
                         }
-                        let line = String::from_utf8_lossy(&pending).into_owned();
-                        pending.clear();
-                        handle_rsync_line(
-                            &line,
-                            &log_path,
-                            &stats_lines,
-                            &last_progress_log,
-                            &last_progress,
-                        );
-                    } else {
-                        pending.push(byte);
                     }
                 }
-            }
-            if !pending.is_empty() {
-                let line = String::from_utf8_lossy(&pending).into_owned();
-                handle_rsync_line(
-                    &line,
-                    &log_path,
-                    &stats_lines,
-                    &last_progress_log,
-                    &last_progress,
-                );
-            }
-        })
+                if !pending.is_empty() {
+                    let line = String::from_utf8_lossy(&pending).into_owned();
+                    handle_rsync_line(
+                        &line,
+                        &log_path,
+                        &stats_lines,
+                        &last_progress_log,
+                        &last_progress,
+                        &sink,
+                    );
+                }
+            })
+        }
     };
 
     let out_handle = if let Some(out) = stdout {
@@ -379,8 +413,7 @@ fn run_rsync_streaming(
         if let Some(ref p) = *guard {
             let line = p.summary_line();
             append_line(&log_path, &line);
-            println!("{line}");
-            let _ = std::io::stdout().flush();
+            sink.on_progress(p);
         }
     }
 
@@ -403,6 +436,7 @@ fn handle_rsync_line(
     stats_lines: &Mutex<Vec<String>>,
     last_progress_log: &Mutex<Instant>,
     last_progress: &Mutex<Option<TransferProgress>>,
+    sink: &Arc<dyn ProgressSink>,
 ) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -412,6 +446,7 @@ fn handle_rsync_line(
         if let Ok(mut g) = last_progress.lock() {
             *g = Some(progress.clone());
         }
+        sink.on_progress(&progress);
         // Throttle log noise: at most every 3s (progress2 updates many times/sec via \r).
         let should_log = last_progress_log
             .lock()
@@ -427,8 +462,6 @@ fn handle_rsync_line(
         if should_log {
             let msg = progress.summary_line();
             append_line(log_path, &msg);
-            println!("{msg}");
-            let _ = std::io::stdout().flush();
         }
         return;
     }
@@ -437,10 +470,10 @@ fn handle_rsync_line(
             s.push(trimmed.to_string());
         }
         append_line(log_path, trimmed);
-        println!("{trimmed}");
+        sink.on_stats_line(trimmed);
         return;
     }
     // Other rsync chatter (errors, warnings)
     append_line(log_path, &format!("rsync: {trimmed}"));
-    eprintln!("rsync: {trimmed}");
+    sink.on_rsync_line(trimmed);
 }

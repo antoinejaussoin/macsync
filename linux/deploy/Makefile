@@ -21,7 +21,7 @@ install-service:
 		'' \
 		'[Service]' \
 		'Type=simple' \
-		'ExecStart=$(PREFIX)/macsync' \
+		'ExecStart=$(PREFIX)/macsync --daemon' \
 		'ExecReload=/bin/kill -HUP $$MAINPID' \
 		'Restart=on-failure' \
 		'RestartSec=10' \

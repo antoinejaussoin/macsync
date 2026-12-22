@@ -23,6 +23,42 @@ pub struct PairState {
     pub last_integrity_ok: Option<bool>,
     /// Last time we sent a mount/destination alert (ISO local naive).
     pub last_mount_alert: Option<String>,
+    #[serde(default)]
+    pub last_backup_stamp: Option<String>,
+    #[serde(default)]
+    pub last_backup_summary: Option<String>,
+    #[serde(default)]
+    pub last_backup_duration_secs: Option<u64>,
+    #[serde(default)]
+    pub last_integrity_message: Option<String>,
+    #[serde(default)]
+    pub stats: Option<PairStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PairStats {
+    #[serde(default)]
+    pub measured_at: Option<String>,
+    #[serde(default)]
+    pub unique_total: Option<u64>,
+    #[serde(default)]
+    pub unique_total_partial: bool,
+    #[serde(default)]
+    pub source_bytes: Option<u64>,
+    #[serde(default)]
+    pub snapshots: HashMap<String, SnapshotStat>,
+    /// Oldest-to-newest stamps that had cache entries at last measure/reconcile.
+    #[serde(default)]
+    pub measured_stamps: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SnapshotStat {
+    pub unique_bytes: u64,
+    #[serde(default)]
+    pub files: u64,
 }
 
 impl AppState {
@@ -39,7 +75,9 @@ impl AppState {
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, text)
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
     }
 
     pub fn pair_mut(&mut self, id: &str) -> &mut PairState {
@@ -62,9 +100,20 @@ impl AppState {
         p.last_backup_ok = Some(ok);
     }
 
+    pub fn record_backup_run(&mut self, id: &str, stamp: &str, summary: &str, duration_secs: u64) {
+        let p = self.pair_mut(id);
+        p.last_backup_stamp = Some(stamp.to_string());
+        p.last_backup_summary = Some(summary.to_string());
+        p.last_backup_duration_secs = Some(duration_secs);
+    }
+
     pub fn mark_integrity(&mut self, id: &str, ok: bool) {
         let p = self.pair_mut(id);
         p.last_integrity = Some(now_local().format("%Y-%m-%dT%H:%M:%S").to_string());
         p.last_integrity_ok = Some(ok);
+    }
+
+    pub fn record_integrity_message(&mut self, id: &str, message: &str) {
+        self.pair_mut(id).last_integrity_message = Some(message.to_string());
     }
 }

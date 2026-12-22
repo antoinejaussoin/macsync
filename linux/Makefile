@@ -1,4 +1,4 @@
-.PHONY: build release test linux-amd64 clean
+.PHONY: build release test linux-amd64 macos clean
 
 TARGET_LINUX ?= x86_64-unknown-linux-gnu
 
@@ -26,6 +26,9 @@ linux-amd64:
 		exit 1; \
 	fi
 	cargo build --release --target $(TARGET_LINUX)
+
+# Native host build (macOS or Linux).
+macos: release
 
 clean:
 	cargo clean
