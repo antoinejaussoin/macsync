@@ -132,6 +132,16 @@ scripts/deploy-linux.sh
 
 That builds a Linux release binary, copies **only** the binary to `/home/antoine/macsync/macsync`, updates the user unit to `macsync --daemon` if needed, and restarts the daemon. It never modifies or deletes `config.toml`. Override with `LINUX_HOST` and `LINUX_REMOTE_DIR`.
 
+## Deploy to the Mac
+
+From the repo root, on a Mac that can `ssh mini`:
+
+```bash
+scripts/deploy-macos.sh
+```
+
+That builds a macOS release binary for the remote architecture, copies **only** the binary to `/Users/antoine/macsync/macsync`, and restarts the LaunchAgent when `config.toml` already has at least one project. It never modifies or deletes `config.toml`. Override with `MAC_HOST` and `MAC_REMOTE_DIR`. If the remote config is missing or empty, the script leaves the daemon stopped so you can open the TUI, add a project, and install the LaunchAgent.
+
 ## Daemon
 
 The scheduler is `macsync --daemon`. From the TUI, press `d` then `i` to install and start the user service, or `u` to uninstall it. The same actions are available as:
