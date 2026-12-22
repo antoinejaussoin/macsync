@@ -46,6 +46,8 @@ pub struct PairStats {
     #[serde(default)]
     pub source_bytes: Option<u64>,
     #[serde(default)]
+    pub source_measured_at: Option<String>,
+    #[serde(default)]
     pub snapshots: HashMap<String, SnapshotStat>,
     /// Oldest-to-newest stamps that had cache entries at last measure/reconcile.
     #[serde(default)]

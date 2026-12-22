@@ -23,7 +23,7 @@ use crate::retention::list_snapshots;
 use crate::rsync::{check_rsync, resolve_rsync_path};
 use crate::schedule::{now_local, truncate_minute, CronExpr, ScheduleTracker};
 use crate::state::AppState;
-use crate::stats::reconcile_cache;
+use crate::stats::{measure_new_snapshot, reconcile_cache};
 
 static RELOAD: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -157,7 +157,42 @@ fn run_job(
                         done.elapsed.as_secs(),
                     );
                     reconcile_pair_cache(&mut st, pair_id, Path::new(&pair.destination));
+                    let previous = st.pairs.get(pair_id).and_then(|p| p.stats.clone());
                     let _ = st.save(state_file);
+                    drop(st);
+                    log.info(&format!("Measuring unique size of snapshot {}", done.stamp));
+                    match measure_new_snapshot(
+                        Path::new(&pair.destination),
+                        &done.stamp,
+                        previous.as_ref(),
+                        cancel,
+                        |_| {},
+                        |stats| {
+                            let mut st = state.lock().unwrap();
+                            st.merge_from_disk(state_file);
+                            st.pair_mut(pair_id).stats = Some(stats.clone());
+                            let _ = st.save(state_file);
+                        },
+                    ) {
+                        Ok(result) => {
+                            let mut st = state.lock().unwrap();
+                            st.merge_from_disk(state_file);
+                            st.pair_mut(pair_id).stats = Some(result.stats.clone());
+                            let _ = st.save(state_file);
+                            if let Some(stat) = result.stats.snapshots.get(&done.stamp) {
+                                log.info(&format!(
+                                    "Snapshot {} unique size {} ({} entries)",
+                                    done.stamp, stat.unique_bytes, stat.files
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            log.warn(&format!(
+                                "Could not measure snapshot {}: {e}",
+                                done.stamp
+                            ));
+                        }
+                    }
                 }
                 Err(e) => {
                     log.error(&e.0);

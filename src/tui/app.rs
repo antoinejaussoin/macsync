@@ -68,6 +68,7 @@ pub struct PairRow {
     pub free_bytes: Option<u64>,
     pub cached_total: Option<u64>,
     pub cached_partial: bool,
+    pub source_bytes: Option<u64>,
     pub source: String,
     pub destination: String,
 }
@@ -267,6 +268,7 @@ impl App {
                 free_bytes: if dest_ok { free_bytes(dest) } else { None },
                 cached_total,
                 cached_partial,
+                source_bytes: stats.and_then(|s| s.source_bytes),
                 source: pair.source.clone(),
                 destination: pair.destination.clone(),
             });
@@ -333,7 +335,10 @@ impl App {
     pub fn apply_event(&mut self, ev: WorkEvent) {
         match ev {
             WorkEvent::BackupProgress(p) => self.backup_progress = Some(p),
-            WorkEvent::MeasureProgress(p) => self.measure_progress = Some(p),
+            WorkEvent::MeasureProgress(p) => {
+                self.backup_progress = None;
+                self.measure_progress = Some(p);
+            }
             WorkEvent::Status(s) => {
                 self.status_line = s.clone();
                 self.flash(s);
