@@ -107,6 +107,7 @@ Useful keys:
 | `i` | Integrity check |
 | `c` / `g` | Edit pair config / global settings |
 | `e` | Show and copy a restore `rsync` command |
+| `d` | Delete the selected snapshot (asks for confirmation) |
 | `d` | Daemon view |
 | `x` | Cancel the current job and clear the TUI queue |
 | `?` | Help |

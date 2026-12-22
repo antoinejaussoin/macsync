@@ -7,7 +7,9 @@ use crate::fsinfo::free_bytes;
 use crate::lock::{daemon_status, read_job, JobInfo};
 use crate::notify::destination_ok;
 use crate::paths::{config_path, log_file, state_path};
-use crate::retention::{latest_snapshot_name, list_snapshots, retention_plan};
+use crate::retention::{
+    latest_snapshot_name, list_snapshots, replacement_latest, retention_plan,
+};
 use crate::rsync::{format_bytes, resolve_rsync_path, TransferProgress};
 use crate::schedule::{next_after, now_local, CronExpr};
 use crate::state::{AppState, PairStats};
@@ -78,6 +80,14 @@ pub struct SnapRow {
     pub is_latest: bool,
 }
 
+#[derive(Clone)]
+pub struct ConfirmDelete {
+    pub pair_id: String,
+    pub snapshot: String,
+    pub is_latest: bool,
+    pub previous: Option<String>,
+}
+
 pub struct App {
     pub screen: Screen,
     pub prev_screen: Screen,
@@ -112,6 +122,7 @@ pub struct App {
     pub edit_buffer: String,
     pub editing: bool,
     pub restore_cmd: Option<String>,
+    pub confirm_delete: Option<ConfirmDelete>,
     pub last_refresh: Instant,
     pub status_line: String,
 }
@@ -153,6 +164,7 @@ impl App {
             edit_buffer: String::new(),
             editing: false,
             restore_cmd: None,
+            confirm_delete: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
             status_line: String::new(),
         };
@@ -364,6 +376,46 @@ impl App {
             format!("{}/", pair.source)
         };
         Some(format!("rsync -aHAX \"{src}\" \"{dest}\""))
+    }
+
+    pub fn begin_delete_confirm(&mut self) -> Result<(), String> {
+        if self.job_running {
+            return Err("A job is already running".into());
+        }
+        if self.daemon_job.is_some() {
+            return Err("Cannot delete a snapshot while another job is running".into());
+        }
+        let pair = self
+            .selected_pair()
+            .ok_or_else(|| "No project selected".to_string())?;
+        let row = self
+            .rows
+            .get(self.selected)
+            .ok_or_else(|| "No project selected".to_string())?;
+        if !row.dest_ok {
+            return Err(format!("Destination is not available: {}", row.dest_error));
+        }
+        if row.inprogress {
+            return Err("Cannot delete a snapshot while an incomplete snapshot is present".into());
+        }
+        let snap = self
+            .snaps
+            .get(self.snap_selected)
+            .ok_or_else(|| "Select a snapshot first".to_string())?;
+        let dest = Path::new(&pair.destination);
+        let listed = list_snapshots(dest).unwrap_or_default();
+        let previous = if snap.is_latest {
+            replacement_latest(&listed, &snap.name)
+        } else {
+            None
+        };
+        self.confirm_delete = Some(ConfirmDelete {
+            pair_id: pair.id.clone(),
+            snapshot: snap.name.clone(),
+            is_latest: snap.is_latest,
+            previous,
+        });
+        Ok(())
     }
 }
 

@@ -175,6 +175,76 @@ pub fn apply_retention(dest: &Path, policy: &RetentionPolicy) -> std::io::Result
     Ok(deleted)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedSnapshot {
+    pub name: String,
+    pub latest_now: Option<String>,
+}
+
+/// Choose the snapshot `latest` should point at after `deleted` is removed.
+/// Prefer the newest remaining snapshot older than `deleted`; otherwise the
+/// newest remaining snapshot. `None` means no snapshots will remain.
+pub fn replacement_latest(
+    snaps_newest_first: &[(String, NaiveDateTime)],
+    deleted: &str,
+) -> Option<String> {
+    let remaining: Vec<&str> = snaps_newest_first
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| *name != deleted)
+        .collect();
+    remaining
+        .iter()
+        .copied()
+        .find(|name| *name < deleted)
+        .or_else(|| remaining.first().copied())
+        .map(str::to_string)
+}
+
+/// Remove one finished snapshot. If it is `latest`, retarget that symlink first.
+pub fn delete_snapshot(dest: &Path, name: &str) -> std::io::Result<DeletedSnapshot> {
+    if parse_stamp(name).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a snapshot name: {name}"),
+        ));
+    }
+    let path = dest.join(name);
+    let meta = fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} is not a snapshot directory"),
+        ));
+    }
+
+    let snaps = list_snapshots(dest)?;
+    if !snaps.iter().any(|(snap, _)| snap == name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("snapshot {name} not found"),
+        ));
+    }
+
+    if latest_snapshot_name(dest).as_deref() == Some(name) {
+        match replacement_latest(&snaps, name) {
+            Some(prev) => ensure_relative_latest(dest, &prev)?,
+            None => {
+                let link = dest.join("latest");
+                if link.exists() || fs::symlink_metadata(&link).is_ok() {
+                    fs::remove_file(&link)?;
+                }
+            }
+        }
+    }
+
+    remove_tree(&path)?;
+    Ok(DeletedSnapshot {
+        name: name.to_string(),
+        latest_now: latest_snapshot_name(dest),
+    })
+}
+
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     chmod_tree_writable(path)?;
     if path.is_dir() {
@@ -311,5 +381,91 @@ mod tests {
         assert_eq!(s, "2024-06-15T143045");
         assert_eq!(parse_stamp(&s).unwrap(), now.naive_local());
         assert!(parse_stamp("short").is_none());
+    }
+
+    fn write_snap(dest: &Path, name: &str) {
+        let dir = dest.join(name);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("file.txt"), b"hello").unwrap();
+        make_snapshot_read_only(&dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_prefers_older_then_newest_remaining() {
+        let snaps = vec![
+            stamp("2024-01-03T120000"),
+            stamp("2024-01-02T120000"),
+            stamp("2024-01-01T120000"),
+        ];
+        assert_eq!(
+            replacement_latest(&snaps, "2024-01-03T120000").as_deref(),
+            Some("2024-01-02T120000")
+        );
+        assert_eq!(
+            replacement_latest(&snaps, "2024-01-01T120000").as_deref(),
+            Some("2024-01-03T120000")
+        );
+        assert_eq!(replacement_latest(&snaps[..1], "2024-01-03T120000"), None);
+    }
+
+    #[test]
+    fn delete_latest_retargets_previous_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        write_snap(dest, "2024-01-01T120000");
+        write_snap(dest, "2024-01-02T120000");
+        write_snap(dest, "2024-01-03T120000");
+        ensure_relative_latest(dest, "2024-01-03T120000").unwrap();
+
+        let deleted = delete_snapshot(dest, "2024-01-03T120000").unwrap();
+        assert_eq!(deleted.latest_now.as_deref(), Some("2024-01-02T120000"));
+        assert_eq!(
+            latest_snapshot_name(dest).as_deref(),
+            Some("2024-01-02T120000")
+        );
+        assert!(!dest.join("2024-01-03T120000").exists());
+        assert!(dest.join("2024-01-02T120000").is_dir());
+        assert_eq!(
+            fs::read_link(dest.join("latest")).unwrap(),
+            PathBuf::from("2024-01-02T120000")
+        );
+    }
+
+    #[test]
+    fn delete_non_latest_leaves_latest_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        write_snap(dest, "2024-01-01T120000");
+        write_snap(dest, "2024-01-02T120000");
+        ensure_relative_latest(dest, "2024-01-02T120000").unwrap();
+
+        let deleted = delete_snapshot(dest, "2024-01-01T120000").unwrap();
+        assert_eq!(deleted.latest_now.as_deref(), Some("2024-01-02T120000"));
+        assert!(!dest.join("2024-01-01T120000").exists());
+        assert!(dest.join("2024-01-02T120000").is_dir());
+    }
+
+    #[test]
+    fn delete_last_snapshot_removes_latest_link() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        write_snap(dest, "2024-01-01T120000");
+        ensure_relative_latest(dest, "2024-01-01T120000").unwrap();
+
+        let deleted = delete_snapshot(dest, "2024-01-01T120000").unwrap();
+        assert_eq!(deleted.latest_now, None);
+        assert!(!dest.join("2024-01-01T120000").exists());
+        assert!(fs::symlink_metadata(dest.join("latest")).is_err());
+    }
+
+    #[test]
+    fn delete_rejects_non_snapshot_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path();
+        write_snap(dest, "2024-01-01T120000");
+        ensure_relative_latest(dest, "2024-01-01T120000").unwrap();
+        assert!(delete_snapshot(dest, "latest").is_err());
+        assert!(delete_snapshot(dest, "../2024-01-01T120000").is_err());
+        assert!(dest.join("2024-01-01T120000").is_dir());
     }
 }

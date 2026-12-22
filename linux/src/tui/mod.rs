@@ -28,7 +28,7 @@ use crate::stats::MeasureProgress;
 
 use app::{
     apply_global_field, apply_pair_field, global_field_value, new_pair_id, pair_field_value, App,
-    BrowseState, Screen, GLOBAL_FIELDS, PAIR_FIELDS,
+    BrowseState, ConfirmDelete, Screen, GLOBAL_FIELDS, PAIR_FIELDS,
 };
 use browse::{previous_snapshot, visible_entries, BrowseFilter};
 use worker::{spawn_worker, WorkRequest};
@@ -183,6 +183,9 @@ fn handle_key(
     browse_cancel: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
     let code = key.code;
+    if app.confirm_delete.is_some() {
+        return handle_confirm_delete(app, code, req_tx);
+    }
     if app.restore_cmd.is_some() {
         if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
             app.restore_cmd = None;
@@ -315,8 +318,43 @@ fn handle_project(
                 app.flash("Select a snapshot first");
             }
         }
+        KeyCode::Char('d') | KeyCode::Delete => {
+            if let Err(e) = app.begin_delete_confirm() {
+                app.flash(e);
+            }
+        }
         _ => {}
     }
+}
+
+fn handle_confirm_delete(
+    app: &mut App,
+    code: KeyCode,
+    req_tx: &mpsc::Sender<WorkRequest>,
+) -> Result<bool, String> {
+    match code {
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+            app.confirm_delete = None;
+        }
+        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+            let Some(ConfirmDelete {
+                pair_id, snapshot, ..
+            }) = app.confirm_delete.take()
+            else {
+                return Ok(false);
+            };
+            if app.job_running {
+                app.flash("A job is already running");
+                return Ok(false);
+            }
+            app.job_running = true;
+            app.job_kind = "delete".into();
+            app.job_pair = pair_id.clone();
+            let _ = req_tx.send(WorkRequest::DeleteSnapshot { pair_id, snapshot });
+        }
+        _ => {}
+    }
+    Ok(false)
 }
 
 fn open_config(app: &mut App) {
@@ -481,6 +519,9 @@ fn handle_edit_key(app: &mut App, code: KeyCode) -> Result<bool, String> {
 }
 
 fn handle_mouse(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if app.confirm_delete.is_some() || app.restore_cmd.is_some() {
+        return;
+    }
     match mouse.kind {
         MouseEventKind::ScrollDown => match app.screen {
             Screen::Home => {

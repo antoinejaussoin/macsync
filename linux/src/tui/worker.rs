@@ -11,7 +11,7 @@ use crate::lock::{acquire_wait, job_started_now, write_job, JobInfo};
 use crate::logutil::PairLogger;
 use crate::paths::{config_path, log_file, state_path};
 use crate::progress::{ChannelSink, ProgressSink};
-use crate::retention::list_snapshots;
+use crate::retention::{delete_snapshot, list_snapshots};
 use crate::rsync::{resolve_rsync_path, TransferProgress};
 use crate::state::AppState;
 use crate::stats::{measure_pair, reconcile_cache, MeasureProgress};
@@ -23,6 +23,7 @@ pub enum WorkRequest {
     Backup { pair_ids: Vec<String> },
     Integrity { pair_id: String },
     Measure { pair_id: String },
+    DeleteSnapshot { pair_id: String, snapshot: String },
     Cancel,
 }
 
@@ -63,6 +64,10 @@ fn worker_loop(req_rx: Receiver<WorkRequest>, evt_tx: Sender<WorkEvent>, cancel:
             WorkRequest::Measure { pair_id } => {
                 cancel.store(false, Ordering::SeqCst);
                 run_measure(&pair_id, &evt_tx, &cancel);
+            }
+            WorkRequest::DeleteSnapshot { pair_id, snapshot } => {
+                cancel.store(false, Ordering::SeqCst);
+                run_delete(&pair_id, &snapshot, &evt_tx, &cancel);
             }
         }
     }
@@ -413,6 +418,98 @@ fn run_measure(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<AtomicBoo
         }
     }
     drop(lock);
+}
+
+fn run_delete(
+    pair_id: &str,
+    snapshot: &str,
+    evt_tx: &Sender<WorkEvent>,
+    cancel: &Arc<AtomicBool>,
+) {
+    let _ = evt_tx.send(WorkEvent::Status("Waiting for job lock…".into()));
+    let lock = match acquire_wait(cancel) {
+        Ok(l) => l,
+        Err(e) => {
+            fail_job(evt_tx, pair_id, e);
+            return;
+        }
+    };
+    let cfg = match load_cfg() {
+        Ok(c) => c,
+        Err(e) => {
+            fail_job(evt_tx, pair_id, e);
+            return;
+        }
+    };
+    let Some(pair) = cfg.pair_by_id(pair_id).cloned() else {
+        fail_job(evt_tx, pair_id, "pair not found".into());
+        return;
+    };
+    let dest = std::path::Path::new(&pair.destination);
+    if dest_has_inprogress(dest) {
+        fail_job(
+            evt_tx,
+            &pair.id,
+            "Cannot delete a snapshot while an incomplete snapshot is present".into(),
+        );
+        return;
+    }
+    let _ = write_job(&JobInfo {
+        pid: std::process::id(),
+        pair_id: pair.id.clone(),
+        pair_name: pair.name.clone(),
+        kind: "delete".into(),
+        started: job_started_now(),
+        queue: Vec::new(),
+    });
+    let _ = evt_tx.send(WorkEvent::JobStarted {
+        pair_id: pair.id.clone(),
+        kind: "delete".into(),
+    });
+    let log = PairLogger::open(&log_file(&pair.id)).ok();
+    if let Some(log) = &log {
+        log.info(&format!("Deleting snapshot {snapshot}"));
+    }
+    let _ = evt_tx.send(WorkEvent::Status(format!("Deleting snapshot {snapshot}…")));
+    match delete_snapshot(dest, snapshot) {
+        Ok(done) => {
+            let mut st = AppState::load(&state_path());
+            reconcile_pair(&mut st, &pair.id, &pair.destination);
+            let _ = st.save(&state_path());
+            let message = match &done.latest_now {
+                Some(latest) => format!("Deleted snapshot {}; latest is {latest}", done.name),
+                None => format!("Deleted snapshot {}; no snapshots remain", done.name),
+            };
+            if let Some(log) = &log {
+                log.info(&message);
+            }
+            let _ = evt_tx.send(WorkEvent::JobFinished {
+                pair_id: pair.id.clone(),
+                ok: true,
+                message: message.clone(),
+            });
+            let _ = evt_tx.send(WorkEvent::QueueDone { message });
+        }
+        Err(e) => {
+            let message = format!("Could not delete snapshot {snapshot}: {e}");
+            if let Some(log) = &log {
+                log.error(&message);
+            }
+            fail_job(evt_tx, &pair.id, message);
+        }
+    }
+    drop(lock);
+}
+
+fn dest_has_inprogress(dest: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dest) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with(".inprogress-")
+    })
 }
 
 fn reconcile_pair(state: &mut AppState, pair_id: &str, dest: &str) {

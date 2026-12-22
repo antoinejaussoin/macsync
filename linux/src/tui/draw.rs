@@ -66,6 +66,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(cmd) = &app.restore_cmd {
         draw_restore(frame, area, cmd);
     }
+    if let Some(confirm) = &app.confirm_delete {
+        draw_confirm_delete(frame, area, confirm);
+    }
 }
 
 fn panel(title: impl Into<String>, border: Color) -> Block<'static> {
@@ -168,6 +171,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             ("m", "measure"),
             ("c", "config"),
             ("e", "restore"),
+            ("d", "delete"),
             ("x", "cancel"),
             ("esc", "back"),
         ],
@@ -960,7 +964,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup = centered(area, 72, 22);
+    let popup = centered(area, 72, 24);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(help_lines())
@@ -984,6 +988,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_item("enter", "browse snapshot files"),
         help_item("b / i / m", "backup / integrity / measure sizes"),
         help_item("c / e", "config / restore command"),
+        help_item("d", "delete selected snapshot"),
         Line::from(""),
         help_head("Snapshot browser"),
         help_item("enter", "open folder"),
@@ -1073,7 +1078,9 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(PURPLE),
         ));
     }
-    header.push(Span::styled("   x cancel", Style::default().fg(LABEL)));
+    if app.job_kind != "delete" {
+        header.push(Span::styled("   x cancel", Style::default().fg(LABEL)));
+    }
 
     let block = panel(" Job ", WARN);
     let inner = block.inner(popup);
@@ -1110,6 +1117,42 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(log_lines).style(Style::default().bg(PANEL).fg(TEXT)),
         chunks[2],
+    );
+}
+
+fn draw_confirm_delete(frame: &mut Frame, area: Rect, confirm: &super::app::ConfirmDelete) {
+    let popup = centered(area, 70, 10);
+    frame.render_widget(Clear, popup);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Delete snapshot {}?", confirm.snapshot),
+            Style::default().fg(BAD).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "This removes the snapshot directory from disk.",
+            Style::default().fg(TEXT),
+        )),
+    ];
+    if confirm.is_latest {
+        let latest_line = match &confirm.previous {
+            Some(prev) => format!("It is latest. latest will point at {prev}."),
+            None => "It is the last snapshot. latest will be removed.".into(),
+        };
+        lines.push(Line::from(Span::styled(latest_line, Style::default().fg(WARN))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" y / enter ", Style::default().fg(Color::Black).bg(BAD).add_modifier(Modifier::BOLD)),
+        Span::styled(" delete    ", Style::default().fg(TEXT)),
+        Span::styled(" esc / n ", Style::default().fg(Color::Black).bg(DIM).add_modifier(Modifier::BOLD)),
+        Span::styled(" cancel", Style::default().fg(TEXT)),
+    ]));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(panel(" Delete snapshot ", BAD)),
+        popup,
     );
 }
 
