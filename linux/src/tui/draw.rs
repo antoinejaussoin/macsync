@@ -11,6 +11,7 @@ use super::app::{
     GLOBAL_FIELDS, PAIR_FIELDS,
 };
 use super::browse::{self, BrowseFilter, EntryKind};
+use crate::schedule::describe_schedule;
 
 // Dark slate theme with high-contrast labels and status colors.
 const BG: Color = Color::Rgb(16, 20, 28);
@@ -425,7 +426,7 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(10),
+            Constraint::Length(11),
             Constraint::Percentage(45),
             Constraint::Min(5),
         ])
@@ -435,24 +436,12 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
     let enabled = pair.as_ref().map(|p| p.enabled).unwrap_or(false);
     let integrity_sched = pair
         .as_ref()
-        .map(|p| {
-            if p.integrity_schedule.is_empty() {
-                "manual"
-            } else {
-                p.integrity_schedule.as_str()
-            }
-        })
-        .unwrap_or("—");
+        .map(|p| schedule_display(&p.integrity_schedule))
+        .unwrap_or_else(|| "—".into());
     let backup_sched = pair
         .as_ref()
-        .map(|p| {
-            if p.backup_schedule.is_empty() {
-                "manual"
-            } else {
-                p.backup_schedule.as_str()
-            }
-        })
-        .unwrap_or("—");
+        .map(|p| schedule_display(&p.backup_schedule))
+        .unwrap_or_else(|| "—".into());
 
     let overview = vec![
         Line::from(vec![
@@ -531,10 +520,10 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
         ]),
         Line::from(vec![
             label("schedule "),
-            Span::styled(backup_sched.to_string(), Style::default().fg(ACCENT)),
+            Span::styled(backup_sched, Style::default().fg(ACCENT)),
             Span::raw("    "),
             label("check "),
-            Span::styled(integrity_sched.to_string(), Style::default().fg(PURPLE)),
+            Span::styled(integrity_sched, Style::default().fg(PURPLE)),
         ]),
         Line::from(Span::styled(
             pst.and_then(|p| p.last_backup_summary.clone())
@@ -797,14 +786,19 @@ fn draw_config(frame: &mut Frame, area: Rect, app: &App, global: bool) {
         .iter()
         .enumerate()
         .map(|(i, field)| {
-            let value = if app.editing && i == app.edit_field {
-                format!("{}▏", app.edit_buffer)
+            let raw = if app.editing && i == app.edit_field {
+                app.edit_buffer.clone()
             } else if global {
                 global_field_value(&app.cfg, field)
             } else if let Some(pair) = app.selected_pair() {
                 pair_field_value(pair, field)
             } else {
                 String::new()
+            };
+            let value = if app.editing && i == app.edit_field {
+                format!("{raw}▏")
+            } else {
+                raw.clone()
             };
             let selected = i == app.edit_field;
             let label_style = if selected {
@@ -823,10 +817,20 @@ fn draw_config(frame: &mut Frame, area: Rect, app: &App, global: bool) {
             } else {
                 Style::default().fg(field_color(field)).bg(PANEL)
             };
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(format!(" {field:<22}"), label_style),
                 Span::styled(format!(" {value}"), value_style),
-            ]))
+            ];
+            if *field == "backup_schedule" || *field == "integrity_schedule" {
+                let english = describe_schedule(&raw);
+                let english_style = if selected {
+                    Style::default().fg(SEL_FG).bg(SEL_BG)
+                } else {
+                    Style::default().fg(LABEL).bg(PANEL)
+                };
+                spans.push(Span::styled(format!("  {english}"), english_style));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let title = if global {
@@ -840,6 +844,14 @@ fn draw_config(frame: &mut Frame, area: Rect, app: &App, global: bool) {
             .style(Style::default().bg(PANEL).fg(TEXT)),
         area,
     );
+}
+
+fn schedule_display(expr: &str) -> String {
+    if expr.trim().is_empty() {
+        "manual".into()
+    } else {
+        format!("{expr} ({})", describe_schedule(expr))
+    }
 }
 
 fn field_color(field: &str) -> Color {

@@ -85,7 +85,7 @@ Each `[[pair]]` needs:
 - `source` = absolute local path, or `user@host:absolute/path`
 - `destination` = **absolute local** directory that holds dated snapshots. Create it first.
 
-Empty `backup_schedule` / `integrity_schedule` means that job is manual only.
+Empty `backup_schedule` / `integrity_schedule` means that job is manual only. The TUI shows the cron formula and an English translation, for example `0 4 * * 0 (every Sunday at 4am)`.
 
 ## TUI
 
