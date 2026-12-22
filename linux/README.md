@@ -116,6 +116,16 @@ Mouse click selects a row; click again opens it. Keyboard covers every action.
 
 If the daemon is already running, the TUI can still start a backup. A lock file prevents two rsync jobs at once; the TUI waits and shows the wait list.
 
+## Deploy to the Linux box
+
+From the repo root, on a machine that can `ssh prunes`:
+
+```bash
+scripts/deploy-linux.sh
+```
+
+That builds a Linux release binary, copies **only** the binary to `/home/antoine/macsync/macsync`, updates the user unit to `macsync --daemon` if needed, and restarts the daemon. It never modifies or deletes `config.toml`. Override with `LINUX_HOST` and `LINUX_REMOTE_DIR`.
+
 ## Daemon (Linux systemd)
 
 `make deploy-linux` copies `macsync`, a `Makefile`, and `config.example.toml` into `/home/antoine/macsync/` (override with `LINUX_REMOTE_DIR`). On the Linux box:

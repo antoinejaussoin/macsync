@@ -130,6 +130,7 @@ fn run_job(
                 log.error(&msg);
                 maybe_notify_mount(cfg, state, state_file, &pair.id, &pair.name, &msg);
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 st.mark_backup(pair_id, false);
                 let _ = st.save(state_file);
                 return;
@@ -138,6 +139,7 @@ fn run_job(
             match run_backup(cfg, &pair, &log, cancel, sink) {
                 Ok(done) => {
                     let mut st = state.lock().unwrap();
+                    st.merge_from_disk(state_file);
                     clear_mount_alert(&mut st, pair_id);
                     st.mark_backup(pair_id, true);
                     st.record_backup_run(
@@ -152,6 +154,7 @@ fn run_job(
                 Err(e) => {
                     log.error(&e.0);
                     let mut st = state.lock().unwrap();
+                    st.merge_from_disk(state_file);
                     st.mark_backup(pair_id, false);
                     let _ = st.save(state_file);
                     drop(st);
@@ -163,6 +166,7 @@ fn run_job(
             Ok(r) => {
                 let ok = r.outcome != IntegrityOutcome::Failed;
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 st.mark_integrity(pair_id, ok);
                 st.record_integrity_message(pair_id, &r.message);
                 let _ = st.save(state_file);
@@ -170,6 +174,7 @@ fn run_job(
             Err(e) => {
                 log.error(&e.0);
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 st.mark_integrity(pair_id, false);
                 st.record_integrity_message(pair_id, &e.0);
                 let _ = st.save(state_file);
@@ -218,6 +223,7 @@ fn maybe_notify_mount(
     let title = format!("Destination unavailable: {pair_name}");
     match publish(&cfg.notify, &title, message, "warning,cd") {
         Ok(()) => {
+            st.merge_from_disk(state_file);
             mark_mount_alert(&mut st, pair_id);
             let _ = st.save(state_file);
         }
@@ -236,6 +242,7 @@ fn check_destinations(cfg: &Config, state: &Mutex<AppState>, state_file: &Path) 
         match destination_ok(Path::new(&pair.destination)) {
             Ok(()) => {
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 if st.pairs.get(&pair.id).and_then(|p| p.last_mount_alert.as_ref()).is_some() {
                     clear_mount_alert(&mut st, &pair.id);
                     let _ = st.save(state_file);
@@ -309,6 +316,7 @@ pub fn run_daemon() -> Result<(), String> {
         let due = jobs_due(&schedules, &mut tracker, now);
         {
             let mut st = state.lock().unwrap();
+            st.merge_from_disk(&state_file);
             st.set_scheduler_tick(now);
             let _ = st.save(&state_file);
         }

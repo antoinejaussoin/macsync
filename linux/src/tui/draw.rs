@@ -285,7 +285,7 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
                 .bg(status_color(r, app))
                 .add_modifier(Modifier::BOLD)
         };
-        if wide {
+        let row = if wide {
             Row::new(vec![
                 Cell::from(r.name.clone()).style(base.add_modifier(Modifier::BOLD)),
                 Cell::from(format!(" {status} ")).style(status_style),
@@ -305,7 +305,8 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
                 Cell::from(r.last_backup.clone().unwrap_or_else(|| "never".into()))
                     .style(tint(base, selected, LABEL)),
             ])
-        }
+        };
+        row.style(base)
     });
 
     let widths = if wide {
@@ -328,7 +329,7 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let table = Table::new(rows, widths)
-        .header(header)
+        .header(header.style(Style::default().bg(HEADER_BG)))
         .block(panel(" Projects ", ACCENT))
         .style(Style::default().bg(PANEL).fg(TEXT));
     frame.render_widget(table, area);
@@ -551,14 +552,16 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
         ],
     )
     .header(
-        Row::new(vec!["Snapshot", "", "Retain", "Unique", "Files"]).style(
-            Style::default()
-                .fg(TITLE)
-                .bg(HEADER_BG)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Row::new(vec!["Snapshot", "", "Retain", "Unique", "Files"])
+            .style(
+                Style::default()
+                    .fg(TITLE)
+                    .bg(HEADER_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
     )
     .block(panel(selected_label, PURPLE))
+    .row_highlight_style(Style::default().fg(SEL_FG).bg(SEL_BG))
     .style(Style::default().bg(PANEL).fg(TEXT));
     if app.snaps.is_empty() {
         app.snap_table.select(None);
@@ -607,6 +610,7 @@ fn snap_row(i: usize, s: &SnapRow, selected: usize) -> Row<'static> {
         Cell::from(s.files.map(|n| n.to_string()).unwrap_or_else(|| "—".into()))
             .style(tint(base, sel, LABEL)),
     ])
+    .style(base)
 }
 
 fn label(text: &str) -> Span<'static> {
