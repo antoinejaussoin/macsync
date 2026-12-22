@@ -869,6 +869,14 @@ fn snap_row(i: usize, s: &SnapRow, selected: usize, measuring: bool) -> Row<'sta
     .style(base)
 }
 
+fn queue_item_name(item: &super::worker::QueueItem) -> &str {
+    if item.pair_name.is_empty() {
+        item.pair_id.as_str()
+    } else {
+        item.pair_name.as_str()
+    }
+}
+
 fn label(text: &str) -> Span<'static> {
     Span::styled(text.to_string(), Style::default().fg(LABEL))
 }
@@ -1062,7 +1070,7 @@ fn draw_daemon(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from(vec![
             label("TUI running  "),
             Span::styled(
-                format!("{} {}", run.pair_id, run.status),
+                format!("{} {} {}", run.kind, queue_item_name(run), run.status),
                 Style::default().fg(WARN),
             ),
         ]));
@@ -1070,7 +1078,10 @@ fn draw_daemon(frame: &mut Frame, area: Rect, app: &App) {
     for item in &app.queue_waiting {
         lines.push(Line::from(vec![
             label("TUI queued  "),
-            Span::styled(item.pair_id.clone(), Style::default().fg(PURPLE)),
+            Span::styled(
+                format!("{} {}", item.kind, queue_item_name(item)),
+                Style::default().fg(PURPLE),
+            ),
         ]));
     }
     if app.config_dirty_reload {
@@ -1294,7 +1305,7 @@ fn job_header_spans(app: &App) -> Vec<Span<'static>> {
     }
     if let Some(run) = &app.queue_running {
         header.push(Span::styled(
-            format!("  running {}", run.pair_id),
+            format!("  running {} {}", run.kind, queue_item_name(run)),
             Style::default().fg(WARN),
         ));
     }

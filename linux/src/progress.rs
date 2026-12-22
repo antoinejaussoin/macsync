@@ -27,17 +27,11 @@ impl ProgressSink for ChannelSink {
         }
     }
 
-    fn on_stats_line(&self, line: &str) {
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(crate::tui::WorkEvent::LogLine(line.to_string()));
-        }
+    fn on_stats_line(&self, _line: &str) {
+        // The TUI tails the on-disk log. Live undated channel lines made it flicker.
     }
 
-    fn on_rsync_line(&self, line: &str) {
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(crate::tui::WorkEvent::LogLine(format!("rsync: {line}")));
-        }
-    }
+    fn on_rsync_line(&self, _line: &str) {}
 }
 
 /// Mirrors progress to stdout/stderr, matching the old daemon behaviour.

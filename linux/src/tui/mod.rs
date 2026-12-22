@@ -37,7 +37,6 @@ use worker::{spawn_worker, WorkRequest};
 pub enum WorkEvent {
     BackupProgress(TransferProgress),
     MeasureProgress(MeasureProgress),
-    LogLine(String),
     Status(String),
     JobStarted { pair_id: String, kind: String },
     JobFinished {

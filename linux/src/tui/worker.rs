@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -220,6 +221,14 @@ fn run_backup_queue(
     });
 }
 
+fn queue_pair_name(names: &HashMap<String, String>, pair_id: &str) -> String {
+    names
+        .get(pair_id)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_else(|| pair_id.to_string())
+}
+
 fn publish_queue(
     evt_tx: &Sender<WorkEvent>,
     current: &str,
@@ -227,19 +236,28 @@ fn publish_queue(
     finished: &[QueueItem],
     status: &str,
 ) {
+    let names = load_cfg()
+        .ok()
+        .map(|cfg| {
+            cfg.pair
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
     let waiting = pending
         .iter()
         .skip(1)
         .map(|id| QueueItem {
             pair_id: id.clone(),
-            pair_name: id.clone(),
+            pair_name: queue_pair_name(&names, id),
             kind: "backup".into(),
             status: "queued".into(),
         })
         .collect();
     let running = Some(QueueItem {
         pair_id: current.to_string(),
-        pair_name: current.to_string(),
+        pair_name: queue_pair_name(&names, current),
         kind: "backup".into(),
         status: status.to_string(),
     });

@@ -321,10 +321,6 @@ impl App {
         match ev {
             WorkEvent::BackupProgress(p) => self.backup_progress = Some(p),
             WorkEvent::MeasureProgress(p) => self.measure_progress = Some(p),
-            WorkEvent::LogLine(_) => {
-                // The on-disk log already has timestamped lines. Mixing live
-                // undated channel lines with the file tail made the log flicker.
-            }
             WorkEvent::Status(s) => {
                 self.status_line = s.clone();
                 self.flash(s);
