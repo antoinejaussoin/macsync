@@ -53,6 +53,18 @@ pub fn log_file(pair_id: &str) -> PathBuf {
     logs_dir().join(format!("{pair_id}.log"))
 }
 
+pub fn lock_path() -> PathBuf {
+    data_dir().join("macsync.lock")
+}
+
+pub fn job_path() -> PathBuf {
+    data_dir().join("macsync.job")
+}
+
+pub fn pid_path() -> PathBuf {
+    data_dir().join("macsync.pid")
+}
+
 /// `user@host:path` (or `host:path`). Returns None when there is no host separator.
 pub fn parse_remote_source(source: &str) -> Option<(String, String)> {
     let source = source.trim();

@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 # config.toml, state.toml, and logs/ live next to this binary
-ExecStart=%h/.local/bin/macsync
+ExecStart=%h/.local/bin/macsync --daemon
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=10

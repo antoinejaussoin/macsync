@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -10,14 +9,20 @@ use std::path::Path;
 use crate::backup::run_backup;
 use crate::config::Config;
 use crate::integrity::{run_integrity, IntegrityOutcome};
-use crate::logutil::{ensure_data_dirs, PairLogger};
+use crate::lock::{
+    acquire_wait, clear_daemon_pid, job_started_now, write_daemon_pid, write_job, JobInfo,
+};
+use crate::logutil::{ensure_data_dirs, set_echo_stdio, PairLogger};
 use crate::notify::{
     clear_mount_alert, destination_ok, mark_mount_alert, publish, should_mount_alert,
 };
 use crate::paths::{config_path, log_file, state_path};
-use crate::rsync::check_rsync;
+use crate::progress::{ProgressSink, StdioSink};
+use crate::retention::list_snapshots;
+use crate::rsync::{check_rsync, resolve_rsync_path};
 use crate::schedule::{now_local, truncate_minute, CronExpr, ScheduleTracker};
 use crate::state::AppState;
+use crate::stats::reconcile_cache;
 
 static RELOAD: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -125,20 +130,31 @@ fn run_job(
                 log.error(&msg);
                 maybe_notify_mount(cfg, state, state_file, &pair.id, &pair.name, &msg);
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 st.mark_backup(pair_id, false);
                 let _ = st.save(state_file);
                 return;
             }
-            match run_backup(cfg, &pair, &log, cancel) {
-                Ok(_) => {
+            let sink: Arc<dyn ProgressSink> = Arc::new(StdioSink);
+            match run_backup(cfg, &pair, &log, cancel, sink) {
+                Ok(done) => {
                     let mut st = state.lock().unwrap();
+                    st.merge_from_disk(state_file);
                     clear_mount_alert(&mut st, pair_id);
                     st.mark_backup(pair_id, true);
+                    st.record_backup_run(
+                        pair_id,
+                        &done.stamp,
+                        &done.summary,
+                        done.elapsed.as_secs(),
+                    );
+                    reconcile_pair_cache(&mut st, pair_id, Path::new(&pair.destination));
                     let _ = st.save(state_file);
                 }
                 Err(e) => {
                     log.error(&e.0);
                     let mut st = state.lock().unwrap();
+                    st.merge_from_disk(state_file);
                     st.mark_backup(pair_id, false);
                     let _ = st.save(state_file);
                     drop(st);
@@ -150,16 +166,31 @@ fn run_job(
             Ok(r) => {
                 let ok = r.outcome != IntegrityOutcome::Failed;
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 st.mark_integrity(pair_id, ok);
+                st.record_integrity_message(pair_id, &r.message);
                 let _ = st.save(state_file);
             }
             Err(e) => {
                 log.error(&e.0);
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 st.mark_integrity(pair_id, false);
+                st.record_integrity_message(pair_id, &e.0);
                 let _ = st.save(state_file);
             }
         },
+    }
+}
+
+fn reconcile_pair_cache(state: &mut AppState, pair_id: &str, dest: &Path) {
+    let Ok(snaps) = list_snapshots(dest) else {
+        return;
+    };
+    let mut oldest_first: Vec<String> = snaps.into_iter().map(|(n, _)| n).collect();
+    oldest_first.reverse();
+    if let Some(stats) = state.pair_mut(pair_id).stats.as_mut() {
+        reconcile_cache(stats, &oldest_first);
     }
 }
 
@@ -192,6 +223,7 @@ fn maybe_notify_mount(
     let title = format!("Destination unavailable: {pair_name}");
     match publish(&cfg.notify, &title, message, "warning,cd") {
         Ok(()) => {
+            st.merge_from_disk(state_file);
             mark_mount_alert(&mut st, pair_id);
             let _ = st.save(state_file);
         }
@@ -210,6 +242,7 @@ fn check_destinations(cfg: &Config, state: &Mutex<AppState>, state_file: &Path) 
         match destination_ok(Path::new(&pair.destination)) {
             Ok(()) => {
                 let mut st = state.lock().unwrap();
+                st.merge_from_disk(state_file);
                 if st.pairs.get(&pair.id).and_then(|p| p.last_mount_alert.as_ref()).is_some() {
                     clear_mount_alert(&mut st, &pair.id);
                     let _ = st.save(state_file);
@@ -224,10 +257,14 @@ fn check_destinations(cfg: &Config, state: &Mutex<AppState>, state_file: &Path) 
 
 pub fn run_daemon() -> Result<(), String> {
     ensure_data_dirs().map_err(|e| e.to_string())?;
+    set_echo_stdio(true);
     install_signal_handlers();
+    write_daemon_pid().map_err(|e| e.to_string())?;
 
     let cfg_path = config_path();
-    let cfg = Config::load(&cfg_path).map_err(|e| e.0)?;
+    let mut cfg = Config::load_or_create(&cfg_path).map_err(|e| e.0)?.0;
+    cfg.require_pairs().map_err(|e| e.0)?;
+    cfg.rsync_path = resolve_rsync_path(&cfg.rsync_path);
     let rsync = check_rsync(&cfg.rsync_path).map_err(|e| e.0)?;
     eprintln!(
         "macsync: rsync {} at {}, config {}",
@@ -256,7 +293,8 @@ pub fn run_daemon() -> Result<(), String> {
     while !STOP.load(Ordering::SeqCst) {
         if RELOAD.swap(false, Ordering::SeqCst) {
             match Config::load(&cfg_path) {
-                Ok(new_cfg) => {
+                Ok(mut new_cfg) => {
+                    new_cfg.rsync_path = resolve_rsync_path(&new_cfg.rsync_path);
                     if let Err(e) = check_rsync(&new_cfg.rsync_path) {
                         eprintln!("macsync: reload ignored (rsync): {e}");
                     } else {
@@ -278,6 +316,7 @@ pub fn run_daemon() -> Result<(), String> {
         let due = jobs_due(&schedules, &mut tracker, now);
         {
             let mut st = state.lock().unwrap();
+            st.merge_from_disk(&state_file);
             st.set_scheduler_tick(now);
             let _ = st.save(&state_file);
         }
@@ -293,6 +332,31 @@ pub fn run_daemon() -> Result<(), String> {
                 break;
             }
             cancel.store(false, Ordering::SeqCst);
+
+            let _job_lock = match acquire_wait(&cancel) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    eprintln!("macsync: {e}");
+                    break;
+                }
+            };
+            let pair_name = cfg_lock
+                .read()
+                .unwrap()
+                .pair_by_id(&pair_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| pair_id.clone());
+            let _ = write_job(&JobInfo {
+                pid: std::process::id(),
+                pair_id: pair_id.clone(),
+                pair_name,
+                kind: match kind {
+                    JobKind::Backup => "backup".into(),
+                    JobKind::Integrity => "integrity".into(),
+                },
+                started: job_started_now(),
+                queue: Vec::new(),
+            });
 
             // Propagate STOP into cancel while the job runs.
             let cancel_job = cancel.clone();
@@ -331,77 +395,9 @@ pub fn run_daemon() -> Result<(), String> {
     }
 
     cancel.store(true, Ordering::SeqCst);
+    clear_daemon_pid();
     eprintln!("macsync: shutting down");
     Ok(())
-}
-
-pub fn run_interactive() -> Result<(), String> {
-    ensure_data_dirs().map_err(|e| e.to_string())?;
-    let cfg_path = config_path();
-    let cfg = Config::load(&cfg_path).map_err(|e| e.0)?;
-    let _ = check_rsync(&cfg.rsync_path).map_err(|e| e.0)?;
-
-    let pairs: Vec<_> = cfg.pair.iter().collect();
-    if pairs.is_empty() {
-        return Err("no pairs in config".into());
-    }
-
-    loop {
-        println!("Select a folder pair to back up:");
-        for (i, p) in pairs.iter().enumerate() {
-            println!(
-                "  {}. {} ({})\n     {} → {}",
-                i + 1,
-                p.name,
-                p.id,
-                p.source,
-                p.destination
-            );
-        }
-        print!("Choice [1-{}]: ", pairs.len());
-        let _ = io::stdout().flush();
-
-        let mut line = String::new();
-        let n = io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("stdin closed".into());
-        }
-        let choice = line.trim();
-        if choice.is_empty() {
-            return Err("empty choice".into());
-        }
-        let Ok(idx) = choice.parse::<usize>() else {
-            eprintln!("Invalid choice.");
-            continue;
-        };
-        if idx == 0 || idx > pairs.len() {
-            eprintln!("Invalid choice.");
-            continue;
-        }
-        let pair = pairs[idx - 1];
-        let log = PairLogger::open(&log_file(&pair.id)).map_err(|e| e.to_string())?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        match run_backup(&cfg, pair, &log, &cancel) {
-            Ok(stamp) => {
-                println!("Backup finished: {stamp}");
-                let mut st = AppState::load(&state_path());
-                st.mark_backup(&pair.id, true);
-                let _ = st.save(&state_path());
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("Backup failed: {}", e.0);
-                let mut st = AppState::load(&state_path());
-                st.mark_backup(&pair.id, false);
-                let _ = st.save(&state_path());
-                notify_backup_failed(&cfg, &pair.name, &e.0);
-                return Err(e.0);
-            }
-        }
-    }
 }
 
 pub fn run_test_notify() -> Result<(), String> {

@@ -20,6 +20,35 @@ impl std::fmt::Display for RsyncError {
 
 impl std::error::Error for RsyncError {}
 
+/// Default local rsync. On macOS prefer Homebrew GNU rsync over Apple openrsync.
+pub fn preferred_rsync_path() -> String {
+    resolve_rsync_path("/usr/bin/rsync")
+}
+
+/// If `configured` is missing or openrsync, try common GNU rsync locations.
+pub fn resolve_rsync_path(configured: &str) -> String {
+    if check_rsync(configured).is_ok() {
+        return configured.to_string();
+    }
+    for candidate in gnu_rsync_candidates() {
+        if candidate != configured && check_rsync(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    configured.to_string()
+}
+
+fn gnu_rsync_candidates() -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        out.push("/opt/homebrew/bin/rsync".into());
+        out.push("/usr/local/bin/rsync".into());
+    }
+    out.push("/usr/bin/rsync".into());
+    out
+}
+
 /// Require GNU rsync 3.1 or newer at `path`. Checked once at startup.
 pub fn check_rsync(path: &str) -> Result<RsyncInfo, RsyncError> {
     let p = Path::new(path);
@@ -137,10 +166,11 @@ pub fn backup_arguments(p: &BackupArgParams<'_>) -> Vec<String> {
         "--delete".into(),
         "--delete-excluded".into(),
         "--info=stats2,progress2".into(),
-        "-e".into(),
-        build_ssh_command(p.ssh),
+        // stdout is a pipe, so rsync block-buffers unless line buffering is forced.
+        "--outbuf=L".into(),
     ];
-    append_remote_rsync_path(&mut args, p.remote_rsync_path);
+    append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
+    append_xattr_filters(&mut args);
     if p.read_only {
         args.push("--chmod=Fa-w".into());
     }
@@ -170,10 +200,9 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
         "--checksum".into(),
         "--delete".into(),
         "--out-format=%i|%n".into(),
-        "-e".into(),
-        build_ssh_command(p.ssh),
     ];
-    append_remote_rsync_path(&mut args, p.remote_rsync_path);
+    append_remote_transport(&mut args, p.source, p.ssh, p.remote_rsync_path);
+    append_xattr_filters(&mut args);
     if p.read_only {
         args.push("--chmod=Fa-w".into());
     }
@@ -181,6 +210,28 @@ pub fn integrity_arguments(p: &IntegrityArgParams<'_>) -> Vec<String> {
     args.push(with_trailing_slash(p.source));
     args.push(with_trailing_slash(p.snapshot));
     args
+}
+
+/// Skip Mac resource forks that Linux ext4 cannot store. macOS names the
+/// attribute `com.apple.ResourceFork`; Linux stores it as
+/// `user.com.apple.ResourceFork`. Other xattrs such as
+/// `com.apple.provenance` must stay, or `--link-dest` recopies the file.
+fn append_xattr_filters(args: &mut Vec<String>) {
+    args.push("--filter=-x com.apple.ResourceFork".into());
+    args.push("--filter=-x user.com.apple.ResourceFork".into());
+}
+
+fn append_remote_transport(
+    args: &mut Vec<String>,
+    source: &str,
+    ssh: &SshConfig,
+    remote_rsync_path: &str,
+) {
+    if crate::paths::parse_remote_source(source).is_some() {
+        args.push("-e".into());
+        args.push(build_ssh_command(ssh));
+        append_remote_rsync_path(args, remote_rsync_path);
+    }
 }
 
 fn append_remote_rsync_path(args: &mut Vec<String>, remote: &str) {
@@ -269,6 +320,7 @@ pub fn parse_progress(line: &str) -> Option<TransferProgress> {
         return None;
     }
     let bytes_text = tokens[0].replace(',', "");
+    let bytes_text = bytes_text.strip_suffix('B').unwrap_or(&bytes_text);
     let bytes = bytes_text.parse().ok()?;
     let percent = tokens[1].trim_end_matches('%').parse().ok()?;
     let rate = tokens[2].to_string();
@@ -404,7 +456,11 @@ mod tests {
             remote_rsync_path: "/opt/homebrew/bin/rsync",
         });
         assert_eq!(args[0], "-aHAX");
+        assert!(args.contains(&"--filter=-x com.apple.ResourceFork".to_string()));
+        assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
+        assert!(!args.iter().any(|a| a.contains("-x!")));
         assert!(args.contains(&"--delete".to_string()));
+        assert!(args.contains(&"--outbuf=L".to_string()));
         assert!(args.contains(&"--chmod=Fa-w".to_string()));
         assert!(args.contains(&"--exclude=.DS_Store".to_string()));
         assert!(args.contains(&"--rsync-path=/opt/homebrew/bin/rsync".to_string()));
@@ -433,6 +489,9 @@ mod tests {
         assert!(args.contains(&"--dry-run".to_string()));
         assert!(args.contains(&"--checksum".to_string()));
         assert!(args.contains(&"--out-format=%i|%n".to_string()));
+        assert!(args.contains(&"--filter=-x com.apple.ResourceFork".to_string()));
+        assert!(args.contains(&"--filter=-x user.com.apple.ResourceFork".to_string()));
+        assert!(!args.iter().any(|a| a.contains("-x!")));
         assert!(!args.iter().any(|a| a.starts_with("--link-dest")));
         assert!(!args.iter().any(|a| a.starts_with("--rsync-path=")));
     }
@@ -443,6 +502,23 @@ mod tests {
         assert_eq!(cmd, "ssh -o BatchMode=yes");
         assert!(!cmd.contains("-i"));
         assert!(!cmd.contains("-p"));
+    }
+
+    #[test]
+    fn local_source_omits_ssh() {
+        let ssh = SshConfig::default();
+        let args = backup_arguments(&BackupArgParams {
+            source: "/Users/me/Documents",
+            target: "/tmp/dest/.inprogress-2024-01-01T000000",
+            excludes: &[],
+            read_only: false,
+            link_dest: None,
+            ssh: &ssh,
+            remote_rsync_path: "/opt/homebrew/bin/rsync",
+        });
+        assert!(!args.iter().any(|a| a == "-e"));
+        assert!(!args.iter().any(|a| a.starts_with("--rsync-path=")));
+        assert!(args.iter().any(|a| a == "/Users/me/Documents/"));
     }
 
     #[test]
@@ -458,6 +534,14 @@ mod tests {
         assert_eq!(p.files_transferred, 12);
         assert!(!p.scanning);
         assert!(p.summary_line().contains("1.2 MB"));
+
+        let with_b = parse_progress(
+            "3,836,981,269B   2%   8.01MB/s    0:07:59 (xfr#12, ir-chk=6297/69211)",
+        )
+        .unwrap();
+        assert_eq!(with_b.bytes, 3_836_981_269);
+        assert_eq!(with_b.percent, 2);
+        assert!(with_b.scanning);
     }
 
     #[test]
