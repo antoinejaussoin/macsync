@@ -338,6 +338,26 @@ fn handle_project(
                 });
             }
         }
+        KeyCode::Char('M') => {
+            if app.job_running {
+                app.flash("A job is already running");
+                return;
+            }
+            if let Some(row) = app.rows.get(app.selected) {
+                if crate::config::source_is_remote(&row.source) {
+                    app.flash("Source size is only available for a local folder");
+                    return;
+                }
+                app.job_running = true;
+                app.job_kind = "measure".into();
+                app.job_pair = row.id.clone();
+                app.job_modal_maximized = true;
+                app.measure_progress = None;
+                let _ = req_tx.send(WorkRequest::MeasureSource {
+                    pair_id: row.id.clone(),
+                });
+            }
+        }
         KeyCode::Char('c') => open_config(app),
         KeyCode::Enter => open_browse(app, browse_tx, browse_cancel),
         KeyCode::Char('e') => {

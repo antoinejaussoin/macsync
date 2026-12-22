@@ -15,6 +15,7 @@ mod service;
 mod state;
 mod stats;
 mod tui;
+mod walk;
 
 use std::io::IsTerminal;
 

@@ -278,6 +278,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("b", "backup"),
                 ("i", "integrity"),
                 ("m", "measure"),
+                ("M", "source size"),
                 ("c", "config"),
                 ("e", "restore"),
                 ("d", "delete"),
@@ -658,6 +659,9 @@ fn draw_project(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::raw("    "),
             label("unique "),
             Span::styled(unique_label(&row, app), Style::default().fg(PINK)),
+            Span::raw("    "),
+            label("source size "),
+            Span::styled(format_opt_bytes(row.source_bytes), Style::default().fg(TEAL)),
         ]),
         Line::from(vec![
             label("schedule "),
@@ -1175,7 +1179,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect) {
-    let popup = centered(area, 72, 32);
+    let popup = centered(area, 72, 34);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(help_lines())
@@ -1202,7 +1206,7 @@ fn help_lines() -> Vec<Line<'static>> {
         help_head("Project"),
         help_item("↑↓", "scroll snapshots"),
         help_item("enter", "browse snapshot files"),
-        help_item("b / i / m", "backup / integrity / measure sizes"),
+        help_item("b / i / m / M", "backup / integrity / measure sizes / source size"),
         help_item("c / e", "config / restore command"),
         help_item("d", "delete selected snapshot"),
         help_item("J", "maximize or minimize the job view"),
@@ -1221,7 +1225,15 @@ fn help_lines() -> Vec<Line<'static>> {
         help_item("ctrl-t", "send a test ntfy notification (settings)"),
         Line::from(""),
         Line::from(Span::styled(
-            "Measure walks snapshot trees only when you press m.",
+            "A successful backup measures the new snapshot. m fills any missing sizes.",
+            Style::default().fg(LABEL),
+        )),
+        Line::from(Span::styled(
+            "M measures a local source folder. Snapshot Measure does not walk the source.",
+            Style::default().fg(LABEL),
+        )),
+        Line::from(Span::styled(
+            "Each finished snapshot is saved. Cancel keeps those sizes.",
             Style::default().fg(LABEL),
         )),
         Line::from(Span::styled(

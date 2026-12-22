@@ -16,7 +16,9 @@ use crate::progress::{ChannelSink, ProgressSink};
 use crate::retention::{delete_snapshot, list_snapshots};
 use crate::rsync::{resolve_rsync_path, TransferProgress};
 use crate::state::AppState;
-use crate::stats::{measure_pair, reconcile_cache, MeasureProgress};
+use crate::stats::{
+    measure_new_snapshot, measure_pair, measure_source, reconcile_cache, MeasureProgress,
+};
 
 use super::WorkEvent;
 
@@ -25,6 +27,7 @@ pub enum WorkRequest {
     Backup { pair_ids: Vec<String> },
     Integrity { pair_id: String },
     Measure { pair_id: String },
+    MeasureSource { pair_id: String },
     DeleteSnapshot { pair_id: String, snapshot: String },
     Cancel,
 }
@@ -66,6 +69,10 @@ fn worker_loop(req_rx: Receiver<WorkRequest>, evt_tx: Sender<WorkEvent>, cancel:
             WorkRequest::Measure { pair_id } => {
                 cancel.store(false, Ordering::SeqCst);
                 run_measure(&pair_id, &evt_tx, &cancel);
+            }
+            WorkRequest::MeasureSource { pair_id } => {
+                cancel.store(false, Ordering::SeqCst);
+                run_measure_source(&pair_id, &evt_tx, &cancel);
             }
             WorkRequest::DeleteSnapshot { pair_id, snapshot } => {
                 cancel.store(false, Ordering::SeqCst);
@@ -174,6 +181,7 @@ fn run_backup_queue(
                 st.record_backup_run(&pair.id, &done.stamp, &done.summary, done.elapsed.as_secs());
                 reconcile_pair(&mut st, &pair.id, &pair.destination);
                 let _ = st.save(&state_path());
+                measure_after_backup(&pair, &done.stamp, evt_tx, cancel, &log);
                 results.push(QueueItem {
                     pair_id: pair.id.clone(),
                     pair_name: pair.name.clone(),
@@ -435,25 +443,19 @@ fn run_measure(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<AtomicBoo
         .pairs
         .get(&pair.id)
         .and_then(|p| p.stats.clone());
-    let source = if crate::config::source_is_remote(&pair.source) {
-        None
-    } else {
-        Some(std::path::PathBuf::from(&pair.source))
-    };
     let evt = evt_tx.clone();
+    let pair_id_persist = pair.id.clone();
     match measure_pair(
         dest,
-        source.as_deref(),
         previous.as_ref(),
         cancel,
         move |p: MeasureProgress| {
             let _ = evt.send(WorkEvent::MeasureProgress(p));
         },
+        |stats| persist_pair_stats(&pair_id_persist, stats),
     ) {
         Ok(result) => {
-            let mut st = AppState::load(&state_path());
-            st.pair_mut(&pair.id).stats = Some(result.stats);
-            let _ = st.save(&state_path());
+            persist_pair_stats(&pair.id, &result.stats);
             let _ = evt_tx.send(WorkEvent::JobFinished {
                 pair_id: pair.id.clone(),
                 ok: true,
@@ -551,6 +553,143 @@ fn run_delete(
                 log.error(&message);
             }
             fail_job(evt_tx, &pair.id, message);
+        }
+    }
+    drop(lock);
+}
+
+fn persist_pair_stats(pair_id: &str, stats: &crate::state::PairStats) {
+    let path = state_path();
+    let mut st = AppState::load(&path);
+    st.pair_mut(pair_id).stats = Some(stats.clone());
+    let _ = st.save(&path);
+}
+
+fn measure_after_backup(
+    pair: &crate::config::FolderPair,
+    stamp: &str,
+    evt_tx: &Sender<WorkEvent>,
+    cancel: &Arc<AtomicBool>,
+    log: &PairLogger,
+) {
+    if cancel.load(Ordering::SeqCst) {
+        return;
+    }
+    log.info(&format!("Measuring unique size of snapshot {stamp}"));
+    let _ = write_job(&JobInfo {
+        pid: std::process::id(),
+        pair_id: pair.id.clone(),
+        pair_name: pair.name.clone(),
+        kind: "measure".into(),
+        started: job_started_now(),
+        queue: Vec::new(),
+    });
+    let previous = AppState::load(&state_path())
+        .pairs
+        .get(&pair.id)
+        .and_then(|p| p.stats.clone());
+    let evt = evt_tx.clone();
+    let pair_id = pair.id.clone();
+    match measure_new_snapshot(
+        std::path::Path::new(&pair.destination),
+        stamp,
+        previous.as_ref(),
+        cancel,
+        move |p: MeasureProgress| {
+            let _ = evt.send(WorkEvent::MeasureProgress(p));
+        },
+        |stats| persist_pair_stats(&pair_id, stats),
+    ) {
+        Ok(result) => {
+            persist_pair_stats(&pair.id, &result.stats);
+            if let Some(stat) = result.stats.snapshots.get(stamp) {
+                log.info(&format!(
+                    "Snapshot {stamp} unique size {} ({} entries)",
+                    stat.unique_bytes, stat.files
+                ));
+            }
+        }
+        Err(e) => {
+            log.warn(&format!("Could not measure snapshot {stamp}: {e}"));
+        }
+    }
+}
+
+fn run_measure_source(pair_id: &str, evt_tx: &Sender<WorkEvent>, cancel: &Arc<AtomicBool>) {
+    let _ = evt_tx.send(WorkEvent::Status("Waiting for job lock…".into()));
+    let lock = match acquire_wait(cancel) {
+        Ok(l) => l,
+        Err(e) => {
+            fail_job(evt_tx, pair_id, e);
+            return;
+        }
+    };
+    let cfg = match load_cfg() {
+        Ok(c) => c,
+        Err(e) => {
+            fail_job(evt_tx, pair_id, e);
+            return;
+        }
+    };
+    let Some(pair) = cfg.pair_by_id(pair_id).cloned() else {
+        fail_job(evt_tx, pair_id, "pair not found".into());
+        return;
+    };
+    if crate::config::source_is_remote(&pair.source) {
+        fail_job(
+            evt_tx,
+            pair_id,
+            "Source size is only available for a local folder".into(),
+        );
+        return;
+    }
+    let _ = write_job(&JobInfo {
+        pid: std::process::id(),
+        pair_id: pair.id.clone(),
+        pair_name: pair.name.clone(),
+        kind: "measure".into(),
+        started: job_started_now(),
+        queue: Vec::new(),
+    });
+    let _ = evt_tx.send(WorkEvent::JobStarted {
+        pair_id: pair.id.clone(),
+        kind: "measure".into(),
+    });
+    let evt = evt_tx.clone();
+    match measure_source(
+        std::path::Path::new(&pair.source),
+        cancel,
+        move |p: MeasureProgress| {
+            let _ = evt.send(WorkEvent::MeasureProgress(p));
+        },
+    ) {
+        Ok(bytes) => {
+            let path = state_path();
+            let mut st = AppState::load(&path);
+            let stats = st.pair_mut(&pair.id).stats.get_or_insert_with(Default::default);
+            stats.source_bytes = Some(bytes);
+            stats.source_measured_at = Some(
+                crate::schedule::now_local()
+                    .format("%Y-%m-%dT%H:%M:%S")
+                    .to_string(),
+            );
+            let _ = st.save(&path);
+            let _ = evt_tx.send(WorkEvent::JobFinished {
+                pair_id: pair.id.clone(),
+                ok: true,
+                message: "Source size measurement finished".into(),
+            });
+            let _ = evt_tx.send(WorkEvent::QueueDone {
+                message: "Source size measurement finished".into(),
+            });
+        }
+        Err(e) => {
+            let _ = evt_tx.send(WorkEvent::JobFinished {
+                pair_id: pair.id.clone(),
+                ok: false,
+                message: e.clone(),
+            });
+            let _ = evt_tx.send(WorkEvent::QueueDone { message: e });
         }
     }
     drop(lock);

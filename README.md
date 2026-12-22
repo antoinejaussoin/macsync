@@ -95,7 +95,7 @@ macsync
 macsync --interactive
 ```
 
-The TUI needs a terminal. Cheap stats (snapshot count, last run, free space, cached sizes) refresh without walking backup trees. Unique snapshot size is computed only when you press **m** on a project. Those sizes are stored in `state.toml`. Finished snapshots do not change, so cached sizes stay valid until retention deletes an older snapshot. Incomplete `.inprogress-*` folders are never measured.
+The TUI needs a terminal. Cheap stats (snapshot count, last run, free space, cached sizes) refresh without walking backup trees. After a successful backup, macsync measures the new snapshot and stores that unique size in `state.toml`. Press **m** to fill any missing snapshot sizes. Those sizes are saved as each snapshot finishes, so cancelling Measure keeps the snapshots already done. Finished snapshots do not change, so cached sizes stay valid until retention deletes an older snapshot. Incomplete `.inprogress-*` folders are never measured. Source folder size is separate: press **M** on a project with a local source.
 
 Useful keys:
 
@@ -104,6 +104,7 @@ Useful keys:
 | `enter` | Open the selected project |
 | `b` / `B` | Back up the selected pair / all enabled pairs |
 | `m` | Measure unique snapshot sizes |
+| `M` | Measure local source folder size |
 | `i` | Integrity check |
 | `c` / `g` | Edit pair config / global settings |
 | `e` | Show and copy a restore `rsync` command |
