@@ -12,6 +12,7 @@ use super::app::{
 };
 use super::browse::{self, BrowseFilter, EntryKind};
 use crate::schedule::describe_schedule;
+use crate::version;
 
 // Dark slate theme with high-contrast labels and status colors.
 const BG: Color = Color::Rgb(16, 20, 28);
@@ -138,7 +139,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     };
     let line = Line::from(vec![
         Span::styled(
-            " macsync ",
+            format!(" macsync {} ", version()),
             Style::default()
                 .fg(Color::Black)
                 .bg(ACCENT)

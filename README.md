@@ -41,6 +41,8 @@ make release
 # binary: target/release/macsync
 ```
 
+The version string lives in the repo-root `VERSION` file. Edit that file and rebuild; `macsync --version` and the TUI header show it.
+
 Cross-compile for Ubuntu amd64:
 
 ```bash
